@@ -1,206 +1,270 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { getConnectors, syncConnector, type Connector } from "@/lib/api";
+import { useLocale, useTranslations } from "next-intl";
+import { Cloud, FileUp, FolderOpen, Loader2, Mail, RefreshCw, UploadCloud, X } from "lucide-react";
+import PageHeader from "@/components/page-header";
+import {
+  getConnectors,
+  ingestFiles,
+  syncConnector,
+  type ConnectorCard,
+  type IngestFileSummary,
+} from "@/lib/api";
+import { formatDateTime } from "@/lib/format";
 import { useUser } from "@/lib/user-context";
 
-const STATUS_STYLES: Record<string, string> = {
-  ok: "bg-emerald-100 text-emerald-700",
-  error: "bg-red-100 text-red-700",
-  pending: "bg-amber-100 text-amber-700",
-  default: "bg-slate-100 text-slate-600",
-};
+const ICONS = { sharepoint: Cloud, email: Mail, folder: FolderOpen } as const;
+const LEVELS = ["all", "compliance", "board"] as const;
 
-const ACCESS_LEVELS = ["all", "compliance", "board"] as const;
+function Summary({ files }: { files: IngestFileSummary[] }) {
+  const t = useTranslations("connectors");
+  if (!files.length) return <p className="text-sm text-subtle">{t("nothingNew")}</p>;
+  return (
+    <ul className="divide-y divide-line rounded-lg border border-line" aria-live="polite">
+      {files.map((f) => (
+        <li key={f.doc_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm">
+          <span className="min-w-0">
+            <span className="font-mono font-medium text-fg">{f.doc_id}</span>
+            {f.title && <span className="ml-2 text-subtle">{f.title}</span>}
+          </span>
+          <span className="text-subtle">
+            {t("result", { clauses: f.clauses, conflicts: f.conflicts, review: f.needs_review })}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
-function UploadCard({ authHeaders }: { authHeaders: () => { Authorization: string } | { "X-User": string } }) {
-  const fileRef = useRef<HTMLInputElement>(null);
+function SourceCard({ card, onSynced }: { card: ConnectorCard; onSynced: () => void }) {
+  const t = useTranslations("connectors");
+  const locale = useLocale();
+  const { authHeaders } = useUser();
+  const [syncing, setSyncing] = useState(false);
+  const [files, setFiles] = useState<IngestFileSummary[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const Icon = ICONS[card.connector];
+  const state = !card.enabled ? "off" : card.connected ? "connected" : "notConnected";
+
+  async function sync() {
+    setSyncing(true);
+    setError(null);
+    try {
+      setFiles((await syncConnector(card.connector, authHeaders())).files);
+      onSynced();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : t("syncFailed"));
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  const failed = card.last_status && card.last_status !== "ok";
+  return (
+    <article className="card flex flex-col gap-4 p-5" aria-labelledby={`src-${card.connector}`}>
+      <div className="flex items-start gap-3">
+        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand">
+          <Icon className="h-5 w-5" aria-hidden="true" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h2 id={`src-${card.connector}`} className="text-base font-semibold text-fg">{t(`${card.connector}.name`)}</h2>
+          <p className="text-sm text-subtle">{t(`${card.connector}.description`)}</p>
+        </div>
+        <span
+          className={`badge ${
+            state === "connected" ? (failed ? "bg-bad-soft text-bad" : "bg-ok-soft text-ok") : "bg-muted text-subtle"
+          }`}
+        >
+          {state === "connected" && failed ? t("status.error") : t(`status.${state}`)}
+        </span>
+      </div>
+
+      {state === "connected" ? (
+        <>
+          <p className="text-sm text-subtle">
+            {card.last_run_at ? t("lastSync", { when: formatDateTime(card.last_run_at, locale) ?? "" }) : t("neverSynced")}
+            {card.location && <span className="block font-mono text-xs">{card.location}</span>}
+          </p>
+          {failed && <p className="text-sm text-bad">{t("lastError", { detail: card.last_status ?? "" })}</p>}
+          <button type="button" onClick={sync} disabled={syncing} className="btn-primary self-start">
+            {syncing ? <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <RefreshCw className="h-4 w-4" aria-hidden="true" />}
+            {syncing ? t("syncing") : t("syncNow")}
+          </button>
+        </>
+      ) : (
+        <div className="rounded-lg bg-bg p-4">
+          <p className="mb-2 text-sm font-medium text-fg">{t(state === "off" ? "switchOnTitle" : "setupTitle")}</p>
+          <ol className="list-decimal space-y-1 pl-5 text-sm text-subtle">
+            {(t.raw(state === "off" ? "switchOnSteps" : `${card.connector}.setup`) as string[]).map((s) => (
+              <li key={s}>{s}</li>
+            ))}
+          </ol>
+        </div>
+      )}
+      {error && <p role="alert" className="text-sm text-bad">{error}</p>}
+      {files && <Summary files={files} />}
+    </article>
+  );
+}
+
+function Upload() {
+  const t = useTranslations("connectors");
+  const ta = useTranslations("access");
+  const { authHeaders } = useUser();
+  const inputRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<File[]>([]);
-  const [accessLevel, setAccessLevel] = useState<string>("all");
+  const [level, setLevel] = useState<(typeof LEVELS)[number]>("all");
   const [force, setForce] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [result, setResult] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<IngestFileSummary[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  async function handleUpload() {
-    if (files.length === 0) return;
-    setUploading(true);
+  function add(list: FileList | null) {
+    const ok = Array.from(list ?? []).filter((f) => /\.(pdf|docx|txt|eml)$/i.test(f.name));
+    setFiles((prev) => [...prev, ...ok.filter((f) => !prev.some((p) => p.name === f.name))]);
+  }
+
+  async function submit() {
+    setBusy(true);
+    setError(null);
     setResult(null);
     try {
-      const form = new FormData();
-      files.forEach((f) => form.append("files", f));
-      const auth = authHeaders();
-      const res = await fetch(`/api/tg/ingest?access_level=${accessLevel}&force=${force}`, {
-        method: "POST",
-        headers: auth,  // no Content-Type — browser sets multipart boundary
-        body: form,
-      });
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        setResult({ ok: false, msg: `${res.status}: ${text}` });
-      } else {
-        const data = await res.json() as { doc_ids: string[] };
-        setResult({ ok: true, msg: `Ingested ${data.doc_ids.length} document(s): ${data.doc_ids.join(", ")}` });
-        setFiles([]);
-        if (fileRef.current) fileRef.current.value = "";
-      }
+      setResult((await ingestFiles(files, level, force, authHeaders())).files);
+      setFiles([]);
     } catch (e: unknown) {
-      setResult({ ok: false, msg: e instanceof Error ? e.message : "Upload failed" });
+      setError(e instanceof Error ? e.message : t("uploadFailed"));
     } finally {
-      setUploading(false);
+      setBusy(false);
     }
   }
 
   return (
-    <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
-      <div>
-        <h2 className="text-base font-semibold text-slate-800">Upload Policy Document</h2>
-        <p className="text-xs text-slate-500 mt-0.5">PDF, DOCX, or TXT — ingested immediately into the knowledge base.</p>
-      </div>
+    <section className="card p-5" aria-labelledby="upload-title">
+      <h2 id="upload-title" className="text-lg font-semibold text-fg">{t("upload.title")}</h2>
+      <p className="mb-4 text-sm text-subtle">{t("upload.description")}</p>
 
-      <div className="flex flex-col sm:flex-row gap-3 items-start sm:items-end">
-        <div className="flex-1">
-          <label className="block text-xs font-medium text-slate-600 mb-1">File(s)</label>
-          <input
-            ref={fileRef}
-            type="file"
-            multiple
-            accept=".pdf,.docx,.txt"
-            onChange={(e) => setFiles(Array.from(e.target.files ?? []))}
-            className="block w-full text-sm text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-sm file:font-medium file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 cursor-pointer"
-          />
-        </div>
-
-        <div>
-          <label className="block text-xs font-medium text-slate-600 mb-1">Access level</label>
-          <select
-            value={accessLevel}
-            onChange={(e) => setAccessLevel(e.target.value)}
-            className="border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          >
-            {ACCESS_LEVELS.map((l) => (
-              <option key={l} value={l}>{l}</option>
-            ))}
-          </select>
-        </div>
-
-        <button
-          onClick={handleUpload}
-          disabled={uploading || files.length === 0}
-          className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors whitespace-nowrap"
-        >
-          {uploading ? "Uploading…" : `Upload${files.length > 1 ? ` (${files.length})` : ""}`}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          add(e.dataTransfer.files);
+        }}
+        className={`flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed p-8 text-center transition-colors motion-reduce:transition-none ${
+          dragging ? "border-accent bg-accent-soft" : "border-line bg-bg"
+        }`}
+      >
+        <UploadCloud className="h-8 w-8 text-subtle" aria-hidden="true" />
+        <p className="text-sm text-fg">{t("upload.drop")}</p>
+        <button type="button" onClick={() => inputRef.current?.click()} className="btn-secondary">
+          <FileUp className="h-4 w-4" aria-hidden="true" />
+          {t("upload.choose")}
         </button>
-      </div>
-
-      <label className="flex items-center gap-2 text-xs text-slate-500 cursor-pointer select-none">
         <input
-          type="checkbox"
-          checked={force}
-          onChange={(e) => setForce(e.target.checked)}
-          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+          ref={inputRef}
+          type="file"
+          multiple
+          accept=".pdf,.docx,.txt,.eml"
+          className="sr-only"
+          tabIndex={-1}
+          aria-hidden="true"
+          onChange={(e) => {
+            add(e.target.files);
+            e.target.value = "";
+          }}
         />
-        Re-ingest (overwrite if already ingested)
-      </label>
+        <p className="text-xs text-subtle">{t("upload.formats")}</p>
+      </div>
 
       {files.length > 0 && (
-        <ul className="text-xs text-slate-500 space-y-0.5">
+        <ul className="mt-4 divide-y divide-line rounded-lg border border-line">
           {files.map((f) => (
-            <li key={f.name}>📄 {f.name} <span className="text-slate-400">({(f.size / 1024).toFixed(0)} KB)</span></li>
+            <li key={f.name} className="flex items-center justify-between gap-2 px-4 py-2 text-sm">
+              <span className="truncate text-fg">{f.name}</span>
+              <button
+                type="button"
+                onClick={() => setFiles((prev) => prev.filter((p) => p !== f))}
+                className="btn-ghost"
+                aria-label={t("upload.remove", { name: f.name })}
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </li>
           ))}
         </ul>
       )}
 
+      <fieldset className="mt-5">
+        <legend className="label">{t("upload.access")}</legend>
+        <div className="grid gap-2 sm:grid-cols-3">
+          {LEVELS.map((l) => (
+            <label
+              key={l}
+              className={`flex cursor-pointer items-start gap-2 rounded-lg border p-3 ${level === l ? "border-accent bg-accent-soft" : "border-line"}`}
+            >
+              <input type="radio" name="access" checked={level === l} onChange={() => setLevel(l)} className="mt-1 accent-[rgb(var(--accent))]" />
+              <span>
+                <span className="block text-sm font-medium text-fg">{ta(l)}</span>
+                <span className="block text-xs text-subtle">{t(`upload.who.${l}`)}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+
+      <div className="mt-5 flex flex-wrap items-center gap-4">
+        <label className="flex items-center gap-2 text-sm text-fg">
+          <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} className="h-4 w-4 accent-[rgb(var(--accent))]" />
+          {t("upload.replace")}
+        </label>
+        <button type="button" onClick={submit} disabled={busy || !files.length} className="btn-primary ml-auto">
+          {busy && <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+          {busy ? t("upload.submitting") : t("upload.submit", { count: files.length })}
+        </button>
+      </div>
+      {error && <p role="alert" className="mt-3 text-sm text-bad">{error}</p>}
       {result && (
-        <p className={`text-sm rounded-lg px-3 py-2 ${result.ok ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"}`}>
-          {result.msg}
-        </p>
+        <div className="mt-5">
+          <h3 className="mb-2 text-sm font-semibold text-fg">{t("upload.resultTitle")}</h3>
+          <Summary files={result} />
+        </div>
       )}
-    </div>
+    </section>
   );
 }
 
 export default function ConnectorsPage() {
-  const { authHeaders, isAdmin } = useUser();
-  const [connectors, setConnectors] = useState<Connector[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [syncing, setSyncing] = useState<string | null>(null);
+  const tp = useTranslations("pages");
+  const tc = useTranslations("common");
+  const { authHeaders, isAdmin, ready } = useUser();
+  const [cards, setCards] = useState<ConnectorCard[] | null>(null);
+  const [error, setError] = useState(false);
+
+  function reload() {
+    getConnectors(authHeaders()).then(setCards).catch(() => setError(true));
+  }
 
   useEffect(() => {
-    getConnectors(authHeaders())
-      .then(setConnectors)
-      .catch((e: unknown) =>
-        setError(e instanceof Error ? e.message : "Failed to load")
-      )
-      .finally(() => setLoading(false));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (ready && isAdmin) reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, isAdmin]);
 
-  async function handleSync(name: string) {
-    setSyncing(name);
-    try {
-      await syncConnector(name, authHeaders());
-    } finally {
-      setSyncing(null);
-    }
-  }
-
-  if (!isAdmin) {
-    return (
-      <div className="max-w-2xl mx-auto mt-12 text-center text-slate-500 text-sm">
-        Admin access required.
-      </div>
-    );
-  }
+  if (ready && !isAdmin) return <p className="card p-6 text-sm text-subtle">{tc("adminOnly")}</p>;
 
   return (
-    <div className="max-w-4xl mx-auto space-y-5">
-      <h1 className="text-2xl font-semibold text-slate-800">Connectors &amp; Ingest</h1>
-
-      <UploadCard authHeaders={authHeaders} />
-
-      {loading && <p className="text-sm text-slate-400">Loading…</p>}
-      {error && <p className="text-sm text-red-600">{error}</p>}
-
-      {!loading && !error && connectors.length === 0 && (
-        <div className="bg-slate-50 border border-slate-200 rounded-xl p-6 text-center text-slate-500 text-sm">
-          No connectors configured. Enable connectors in config and restart.
-        </div>
-      )}
-
-      <div className="space-y-3">
-        {connectors.map((c) => (
-          <div
-            key={c.connector}
-            className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm flex items-center justify-between gap-4"
-          >
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <span className="font-medium text-slate-800">{c.connector}</span>
-                <span
-                  className={`text-xs px-2 py-0.5 rounded-full font-semibold ${
-                    STATUS_STYLES[c.last_status] ?? STATUS_STYLES.default
-                  }`}
-                >
-                  {c.last_status ?? "unknown"}
-                </span>
-              </div>
-              <p className="text-xs text-slate-400">
-                Last run: {c.last_run_at ? new Date(c.last_run_at).toLocaleString() : "never"}
-                {c.cursor ? ` · cursor: ${c.cursor}` : ""}
-              </p>
-            </div>
-
-            <button
-              onClick={() => handleSync(c.connector)}
-              disabled={syncing === c.connector}
-              className="shrink-0 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors"
-            >
-              {syncing === c.connector ? "Syncing…" : "Sync now"}
-            </button>
-          </div>
-        ))}
+    <>
+      <PageHeader title={tp("connectors.title")} description={tp("connectors.description")} />
+      {error && <p role="alert" className="card mb-6 border-bad/40 bg-bad-soft p-4 text-sm text-bad">{tc("loadError")}</p>}
+      <div className="mb-6 grid gap-4 lg:grid-cols-3">
+        {cards?.map((c) => <SourceCard key={c.connector} card={c} onSynced={reload} />)}
       </div>
-    </div>
+      <Upload />
+    </>
   );
 }
