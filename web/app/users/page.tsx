@@ -1,6 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useLocale, useTranslations } from "next-intl";
+import { Copy, KeyRound, Loader2, Search, UserPlus } from "lucide-react";
+import PageHeader from "@/components/page-header";
 import {
   createUser,
   getAdminAudit,
@@ -11,112 +14,78 @@ import {
   type PasswordIssued,
   type TGUser,
 } from "@/lib/api";
-import { ACCESS_GROUPS, accessGroupInfo } from "@/lib/access";
+import { ACCESS_GROUPS, levelOfGroup } from "@/lib/access";
+import { formatDateTime } from "@/lib/format";
 import { useUser } from "@/lib/user-context";
 
-const ACTION_LABELS: Record<string, string> = {
-  create: "Created user",
-  access_change: "Changed access level",
-  enable: "Enabled account",
-  disable: "Disabled account",
-  admin_grant: "Made admin",
-  admin_revoke: "Removed admin rights",
-  password_reset: "Reset password",
-};
-
-const groupLabel = (g: unknown) => accessGroupInfo(typeof g === "string" ? g : null)?.label ?? "—";
-
-function auditDetail(e: AdminAuditEntry): string {
-  const d = e.detail;
-  if (e.action === "access_change") return `${groupLabel(d.from)} → ${groupLabel(d.to)}`;
-  if (e.action === "create") return `Access: ${groupLabel(d.access_group)}${d.is_admin ? " · admin" : ""}`;
-  if (e.action === "password_reset") return d.method === "email" ? "Set-password email sent" : "Temporary password issued";
-  return "";
-}
-
-// ── One-time password reveal ──────────────────────────────────────────────────
-
-function PasswordReveal({
-  email,
-  issued,
-  onClose,
-}: {
-  email: string;
-  issued: PasswordIssued;
-  onClose: () => void;
-}) {
-  const [copied, setCopied] = useState(false);
-
-  async function copy() {
-    if (!issued.temporary_password) return;
-    await navigator.clipboard.writeText(issued.temporary_password);
-    setCopied(true);
-  }
-
-  return (
-    <Modal title={issued.email_sent ? "Email sent" : "Temporary password"} onClose={onClose}>
-      {issued.email_sent ? (
-        <p className="text-sm text-slate-600">
-          Keycloak emailed <span className="font-medium">{email}</span> a link to set their password.
-        </p>
-      ) : (
-        <div className="space-y-3">
-          <p className="text-sm text-slate-600">
-            Give this password to <span className="font-medium">{email}</span>.
-          </p>
-          <div className="flex items-center gap-2">
-            <code className="flex-1 font-mono text-base bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 select-all">
-              {issued.temporary_password}
-            </code>
-            <button
-              onClick={copy}
-              className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg"
-            >
-              {copied ? "Copied" : "Copy"}
-            </button>
-          </div>
-          <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-            Shown once. The user must change it at first login.
-          </p>
-        </div>
-      )}
-      <div className="flex justify-end pt-2">
-        <button onClick={onClose} className="px-4 py-1.5 text-sm font-medium text-slate-600 hover:text-slate-800">
-          Done
-        </button>
-      </div>
-    </Modal>
-  );
-}
-
 function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    ref.current?.querySelector<HTMLElement>("input, button")?.focus();
+    return () => prev?.focus();
+  }, []);
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center px-4" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-nav/50 px-4" onClick={onClose}>
       <div
-        className="w-full max-w-md bg-white rounded-xl shadow-lg border border-slate-200 p-5 space-y-4"
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="modal-title"
+        className="card w-full max-w-md space-y-4 p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.key === "Escape" && onClose()}
       >
-        <h2 className="text-lg font-semibold text-slate-800">{title}</h2>
+        <h2 id="modal-title" className="text-lg font-semibold text-fg">{title}</h2>
         {children}
       </div>
     </div>
   );
 }
 
-// ── New user dialog ───────────────────────────────────────────────────────────
+function PasswordReveal({ email, issued, onClose }: { email: string; issued: PasswordIssued; onClose: () => void }) {
+  const t = useTranslations("users");
+  const [copied, setCopied] = useState(false);
+  return (
+    <Modal title={issued.email_sent ? t("emailSentTitle") : t("tempTitle")} onClose={onClose}>
+      {issued.email_sent ? (
+        <p className="text-sm text-subtle">{t("emailSent", { email })}</p>
+      ) : (
+        <div className="space-y-3">
+          <p className="text-sm text-subtle">{t("giveTo", { email })}</p>
+          <div className="flex items-center gap-2">
+            <code className="flex-1 select-all rounded-lg border border-line bg-bg px-3 py-2 font-mono text-base text-fg">
+              {issued.temporary_password}
+            </code>
+            <button
+              type="button"
+              onClick={async () => {
+                await navigator.clipboard.writeText(issued.temporary_password ?? "");
+                setCopied(true);
+              }}
+              className="btn-primary"
+            >
+              <Copy className="h-4 w-4" aria-hidden="true" />
+              {copied ? t("copied") : t("copy")}
+            </button>
+          </div>
+          <p className="rounded-lg bg-warn-soft px-3 py-2 text-sm text-warn">{t("shownOnce")}</p>
+        </div>
+      )}
+      <div className="flex justify-end">
+        <button type="button" onClick={onClose} className="btn-secondary">{t("done")}</button>
+      </div>
+    </Modal>
+  );
+}
 
-function NewUserDialog({
-  onCancel,
-  onCreated,
-  authHeaders,
-}: {
-  onCancel: () => void;
-  onCreated: (u: TGUser, issued: PasswordIssued) => void;
-  authHeaders: ReturnType<typeof useUser>["authHeaders"];
-}) {
+function NewUserDialog({ onCancel, onCreated }: { onCancel: () => void; onCreated: (u: TGUser, issued: PasswordIssued) => void }) {
+  const t = useTranslations("users");
+  const ta = useTranslations("access");
+  const { authHeaders } = useUser();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
-  const [group, setGroup] = useState<string>("tg-employees");
+  const [group, setGroup] = useState("tg-employees");
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -128,60 +97,41 @@ function NewUserDialog({
       const res = await createUser({ name, email, access_group: group }, authHeaders());
       onCreated(res.user, res);
     } catch (e: unknown) {
-      setErr(e instanceof Error ? e.message : "Could not create the user");
+      setErr(e instanceof Error ? e.message : t("createFailed"));
     } finally {
       setSaving(false);
     }
   }
 
-  const input =
-    "w-full border border-slate-300 rounded px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500";
-
   return (
-    <Modal title="New user" onClose={onCancel}>
+    <Modal title={t("newUser")} onClose={onCancel}>
       <form onSubmit={submit} className="space-y-4">
         <div>
-          <label className="block text-xs font-medium text-slate-600 mb-0.5">Full name</label>
-          <input className={input} value={name} onChange={(e) => setName(e.target.value)} required autoFocus />
+          <label htmlFor="nu-name" className="label">{t("fullName")}</label>
+          <input id="nu-name" className="input" value={name} onChange={(e) => setName(e.target.value)} required />
         </div>
         <div>
-          <label className="block text-xs font-medium text-slate-600 mb-0.5">Email (used to sign in)</label>
-          <input className={input} type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+          <label htmlFor="nu-email" className="label">{t("email")}</label>
+          <input id="nu-email" className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
         </div>
         <fieldset className="space-y-2">
-          <legend className="block text-xs font-medium text-slate-600 mb-1">Access level</legend>
+          <legend className="label">{t("accessLevel")}</legend>
           {ACCESS_GROUPS.map((a) => (
-            <label
-              key={a.group}
-              className={`flex items-start gap-2 border rounded-lg px-3 py-2 cursor-pointer ${
-                group === a.group ? "border-indigo-400 bg-indigo-50" : "border-slate-200"
-              }`}
-            >
-              <input
-                type="radio"
-                name="access"
-                className="mt-1"
-                checked={group === a.group}
-                onChange={() => setGroup(a.group)}
-              />
+            <label key={a.group} className={`flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2 ${group === a.group ? "border-accent bg-accent-soft" : "border-line"}`}>
+              <input type="radio" name="access" className="mt-1 accent-[rgb(var(--accent))]" checked={group === a.group} onChange={() => setGroup(a.group)} />
               <span>
-                <span className="block text-sm font-medium text-slate-800">{a.label}</span>
-                <span className="block text-xs text-slate-500">Can see: {a.canSee}</span>
+                <span className="block text-sm font-medium text-fg">{ta(a.level)}</span>
+                <span className="block text-xs text-subtle">{t(`canSee.${a.level}`)}</span>
               </span>
             </label>
           ))}
         </fieldset>
-        {err && <p className="text-xs text-red-600">{err}</p>}
+        {err && <p role="alert" className="text-sm text-bad">{err}</p>}
         <div className="flex justify-end gap-2">
-          <button type="button" onClick={onCancel} className="px-4 py-1.5 text-sm font-medium text-slate-600">
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={saving}
-            className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg"
-          >
-            {saving ? "Creating…" : "Create user"}
+          <button type="button" onClick={onCancel} className="btn-secondary">{t("cancel")}</button>
+          <button type="submit" disabled={saving} className="btn-primary">
+            {saving && <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+            {t("create")}
           </button>
         </div>
       </form>
@@ -189,14 +139,16 @@ function NewUserDialog({
   );
 }
 
-// ── Page ──────────────────────────────────────────────────────────────────────
-
 export default function UsersPage() {
-  const { authHeaders, isAdmin, me } = useUser();
-  const [users, setUsers] = useState<TGUser[]>([]);
+  const t = useTranslations("users");
+  const tp = useTranslations("pages");
+  const ta = useTranslations("access");
+  const tc = useTranslations("common");
+  const locale = useLocale();
+  const { authHeaders, isAdmin, me, ready } = useUser();
+  const [users, setUsers] = useState<TGUser[] | null>(null);
   const [audit, setAudit] = useState<AdminAuditEntry[]>([]);
   const [search, setSearch] = useState("");
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -207,18 +159,18 @@ export default function UsersPage() {
       .then(([u, a]) => {
         setUsers(u);
         setAudit(a);
-        setError(null);
       })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : "Failed to load users"))
-      .finally(() => setLoading(false));
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : tc("loadError")));
   }
 
   useEffect(() => {
-    if (!isAdmin) return;
-    const t = setTimeout(() => reload(search), 250);
-    return () => clearTimeout(t);
+    if (!ready || !isAdmin) return;
+    const timer = setTimeout(() => reload(search), 250);
+    return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search, isAdmin]);
+  }, [search, ready, isAdmin]);
+
+  if (ready && !isAdmin) return <p className="card p-6 text-sm text-subtle">{tc("adminOnly")}</p>;
 
   async function change(u: TGUser, body: Parameters<typeof updateUser>[1], confirmText?: string) {
     if (confirmText && !window.confirm(confirmText)) return;
@@ -227,21 +179,7 @@ export default function UsersPage() {
     try {
       await updateUser(u.id, body, authHeaders());
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Change failed");
-    } finally {
-      setBusy(null);
-      reload();
-    }
-  }
-
-  async function reset(u: TGUser) {
-    if (!window.confirm(`Reset the password for ${u.email}? Their current password stops working.`)) return;
-    setBusy(u.id);
-    setError(null);
-    try {
-      setRevealed({ email: u.email, issued: await resetPassword(u.id, authHeaders()) });
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Reset failed");
+      setError(e instanceof Error ? e.message : t("changeFailed"));
     } finally {
       setBusy(null);
       reload();
@@ -249,143 +187,129 @@ export default function UsersPage() {
   }
 
   function onAccessChange(u: TGUser, group: string) {
-    const from = accessGroupInfo(u.access_group);
-    const to = accessGroupInfo(group);
-    const reduced = ACCESS_GROUPS.findIndex((a) => a.group === group) <
-      ACCESS_GROUPS.findIndex((a) => a.group === u.access_group);
-    change(
-      u,
-      { access_group: group },
-      reduced ? `Change ${u.email} from ${from?.label} to ${to?.label}? They will be signed out everywhere.` : undefined,
-    );
+    const from = levelOfGroup(u.access_group);
+    const to = levelOfGroup(group);
+    const rank = (g: string | null) => ACCESS_GROUPS.findIndex((a) => a.group === g);
+    const reduced = rank(group) < rank(u.access_group);
+    // Every access change is confirmed; reductions also sign the person out everywhere.
+    const msg = t("confirmAccess", { email: u.email, from: from ? ta(from) : ta("none"), to: to ? ta(to) : ta("none") });
+    change(u, { access_group: group }, reduced ? `${msg}\n\n${t("signedOutNote")}` : msg);
   }
 
-  if (!isAdmin) {
-    return <div className="max-w-2xl mx-auto mt-12 text-center text-slate-500 text-sm">Admin access required.</div>;
+  async function reset(u: TGUser) {
+    if (!window.confirm(t("confirmReset", { email: u.email }))) return;
+    setBusy(u.id);
+    setError(null);
+    try {
+      setRevealed({ email: u.email, issued: await resetPassword(u.id, authHeaders()) });
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : t("changeFailed"));
+    } finally {
+      setBusy(null);
+      reload();
+    }
   }
-
-  const th = "px-4 py-3 font-semibold text-slate-600 text-xs uppercase tracking-wide";
 
   return (
-    <div className="max-w-6xl mx-auto space-y-5">
-      <div className="flex items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold text-slate-800">Users</h1>
-          <p className="text-sm text-slate-500 mt-0.5">
-            Decide who can sign in and which documents each person can see.
-          </p>
-        </div>
-        <button
-          onClick={() => setCreating(true)}
-          className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg"
-        >
-          New user
-        </button>
-      </div>
-
-      <input
-        value={search}
-        onChange={(e) => setSearch(e.target.value)}
-        placeholder="Search by name or email"
-        className="w-full max-w-sm border border-slate-300 rounded px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+    <>
+      <PageHeader
+        title={tp("users.title")}
+        description={tp("users.description")}
+        actions={
+          <button type="button" onClick={() => setCreating(true)} className="btn-primary">
+            <UserPlus className="h-4 w-4" aria-hidden="true" />
+            {t("newUser")}
+          </button>
+        }
       />
 
-      {error && (
-        <p className="text-sm bg-red-50 border border-red-200 text-red-700 rounded-lg px-3 py-2">{error}</p>
-      )}
-      {loading && <p className="text-sm text-slate-400">Loading…</p>}
+      <div className="card mb-6 p-4">
+        <label htmlFor="user-search" className="label">{tc("search")}</label>
+        <div className="relative max-w-md">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-subtle" aria-hidden="true" />
+          <input id="user-search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t("searchPlaceholder")} className="input pl-9" />
+        </div>
+      </div>
 
-      {!loading && (
-        <div className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
+      {error && <p role="alert" className="card mb-4 border-bad/40 bg-bad-soft p-4 text-sm text-bad">{error}</p>}
+      {!users && !error && <p className="text-sm text-subtle">{tc("loading")}</p>}
+
+      {users && (
+        <div className="card mb-8 overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-slate-100 bg-slate-50 text-left">
-                  <th className={th}>Person</th>
-                  <th className={th}>Access level</th>
-                  <th className={th}>Admin</th>
-                  <th className={th}>Status</th>
-                  <th className={th}></th>
+            <table className="w-full min-w-[48rem]">
+              <caption className="sr-only">{tp("users.title")}</caption>
+              <thead className="border-b border-line bg-muted/60">
+                <tr>
+                  <th scope="col" className="th">{t("person")}</th>
+                  <th scope="col" className="th">{t("accessLevel")}</th>
+                  <th scope="col" className="th">{t("admin")}</th>
+                  <th scope="col" className="th">{t("status")}</th>
+                  <th scope="col" className="th"><span className="sr-only">{t("actionsCol")}</span></th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-line">
                 {users.length === 0 && (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-6 text-center text-slate-400">No users found.</td>
-                  </tr>
+                  <tr><td colSpan={5} className="td text-center text-subtle">{t("none")}</td></tr>
                 )}
                 {users.map((u) => {
                   const self = u.id === me?.user_id;
-                  const info = accessGroupInfo(u.access_group);
+                  const level = levelOfGroup(u.access_group);
                   return (
-                    <tr key={u.id} className={`hover:bg-slate-50 ${u.enabled ? "" : "opacity-60"}`}>
-                      <td className="px-4 py-3">
-                        <p className="font-medium text-slate-800">
-                          {u.name} {self && <span className="text-xs text-slate-400 font-normal">(you)</span>}
+                    <tr key={u.id} className={u.enabled ? "" : "bg-muted/40"}>
+                      <td className="td">
+                        <p className="font-medium text-fg">
+                          {u.name} {self && <span className="text-xs font-normal text-subtle">({t("you")})</span>}
                         </p>
-                        <p className="text-xs text-slate-400">{u.email}</p>
+                        <p className="text-xs text-subtle">{u.email}</p>
                       </td>
-                      <td className="px-4 py-3">
+                      <td className="td">
                         <select
                           value={u.access_group ?? ""}
                           disabled={busy === u.id}
                           onChange={(e) => onAccessChange(u, e.target.value)}
-                          className="text-sm border border-slate-300 rounded px-2 py-1"
+                          className="input w-auto py-1"
+                          aria-label={t("accessFor", { name: u.name })}
                         >
-                          {!u.access_group && <option value="">No access level</option>}
-                          {ACCESS_GROUPS.map((a) => (
-                            <option key={a.group} value={a.group}>{a.label}</option>
-                          ))}
+                          {!u.access_group && <option value="">{ta("none")}</option>}
+                          {ACCESS_GROUPS.map((a) => <option key={a.group} value={a.group}>{ta(a.level)}</option>)}
                         </select>
-                        <p className="text-xs text-slate-400 mt-1">
-                          {info ? `Can see: ${info.canSee}` : "Can see: no documents"}
-                        </p>
+                        <p className="mt-1 text-xs text-subtle">{level ? t(`canSee.${level}`) : t("canSee.none")}</p>
                       </td>
-                      <td className="px-4 py-3">
-                        <label
-                          className="inline-flex items-center gap-2 text-xs text-slate-600"
-                          title={self ? "You cannot remove your own admin rights" : undefined}
-                        >
+                      <td className="td">
+                        <label className="inline-flex items-center gap-2 text-sm text-fg" title={self ? t("cannotSelfAdmin") : undefined}>
                           <input
                             type="checkbox"
                             checked={u.is_admin}
                             disabled={busy === u.id || (self && u.is_admin)}
-                            onChange={(e) =>
-                              change(
-                                u,
-                                { is_admin: e.target.checked },
-                                e.target.checked ? undefined : `Remove admin rights from ${u.email}?`,
-                              )
-                            }
+                            onChange={(e) => change(u, { is_admin: e.target.checked }, e.target.checked ? undefined : t("confirmRemoveAdmin", { email: u.email }))}
+                            className="h-4 w-4 accent-[rgb(var(--accent))]"
                           />
-                          Admin
+                          {t("admin")}
                         </label>
                       </td>
-                      <td className="px-4 py-3">
+                      <td className="td">
                         <button
+                          type="button"
                           disabled={busy === u.id || self}
-                          title={self ? "You cannot disable your own account" : undefined}
-                          onClick={() =>
-                            change(
-                              u,
-                              { enabled: !u.enabled },
-                              u.enabled ? `Disable ${u.email}? They will be signed out everywhere.` : undefined,
-                            )
-                          }
-                          className={`text-xs font-semibold px-2 py-0.5 rounded-full disabled:cursor-not-allowed ${
-                            u.enabled ? "bg-emerald-100 text-emerald-700" : "bg-slate-200 text-slate-600"
-                          }`}
+                          title={self ? t("cannotSelfDisable") : undefined}
+                          onClick={() => change(u, { enabled: !u.enabled }, u.enabled ? t("confirmDisable", { email: u.email }) : undefined)}
+                          className={`badge disabled:cursor-not-allowed ${u.enabled ? "bg-ok-soft text-ok" : "bg-muted text-subtle"}`}
+                          aria-label={t(u.enabled ? "disableFor" : "enableFor", { name: u.name })}
                         >
-                          {u.enabled ? "Enabled" : "Disabled"}
+                          {u.enabled ? t("enabled") : t("disabled")}
                         </button>
                       </td>
-                      <td className="px-4 py-3 text-right">
+                      <td className="td text-right">
                         <button
+                          type="button"
                           onClick={() => reset(u)}
-                          disabled={busy === u.id}
-                          className="text-xs text-indigo-600 hover:text-indigo-800 font-medium disabled:opacity-40"
+                          disabled={busy === u.id || !u.enabled}
+                          title={!u.enabled ? t("resetDisabledHint") : undefined}
+                          className="btn-ghost text-sm"
                         >
-                          Reset password
+                          <KeyRound className="h-4 w-4" aria-hidden="true" />
+                          {t("resetPassword")}
                         </button>
                       </td>
                     </tr>
@@ -397,47 +321,40 @@ export default function UsersPage() {
         </div>
       )}
 
-      <section className="space-y-2">
-        <h2 className="text-sm font-semibold text-slate-700">Admin activity</h2>
-        <div className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-100 bg-slate-50 text-left">
-                <th className={th}>When</th>
-                <th className={th}>Who</th>
-                <th className={th}>Action</th>
-                <th className={th}>User</th>
-                <th className={th}>Details</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {audit.length === 0 && (
+      <section aria-labelledby="activity-title">
+        <h2 id="activity-title" className="mb-3 text-lg font-semibold text-fg">{t("activity")}</h2>
+        <div className="card overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[40rem]">
+              <thead className="border-b border-line bg-muted/60">
                 <tr>
-                  <td colSpan={5} className="px-4 py-4 text-center text-slate-400 text-xs">No admin actions yet.</td>
+                  <th scope="col" className="th">{t("when")}</th>
+                  <th scope="col" className="th">{t("who")}</th>
+                  <th scope="col" className="th">{t("action")}</th>
+                  <th scope="col" className="th">{t("user")}</th>
                 </tr>
-              )}
-              {audit.map((e) => (
-                <tr key={e.audit_id}>
-                  <td className="px-4 py-2 text-xs text-slate-400 whitespace-nowrap">
-                    {new Date(e.acted_at).toLocaleString()}
-                  </td>
-                  <td className="px-4 py-2 text-xs text-slate-600">{e.actor_name ?? e.actor_id}</td>
-                  <td className="px-4 py-2 text-xs font-medium text-slate-700">{ACTION_LABELS[e.action] ?? e.action}</td>
-                  <td className="px-4 py-2 text-xs text-slate-600">{e.target_email}</td>
-                  <td className="px-4 py-2 text-xs text-slate-500">
-                    {auditDetail(e)}
-                    {e.ends_sessions && <span className="ml-2 text-amber-700">· sessions ended</span>}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {audit.length === 0 && <tr><td colSpan={4} className="td text-center text-subtle">{t("noActivity")}</td></tr>}
+                {audit.map((e) => (
+                  <tr key={e.audit_id}>
+                    <td className="td whitespace-nowrap text-subtle">{formatDateTime(e.acted_at, locale)}</td>
+                    <td className="td">{e.actor_name ?? e.actor_id}</td>
+                    <td className="td font-medium">
+                      {t(`actions.${e.action}`)}
+                      {e.ends_sessions && <span className="ml-2 text-xs font-normal text-warn">· {t("sessionsEnded")}</span>}
+                    </td>
+                    <td className="td text-subtle">{e.target_email}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       </section>
 
       {creating && (
         <NewUserDialog
-          authHeaders={authHeaders}
           onCancel={() => setCreating(false)}
           onCreated={(u, issued) => {
             setCreating(false);
@@ -447,6 +364,6 @@ export default function UsersPage() {
         />
       )}
       {revealed && <PasswordReveal email={revealed.email} issued={revealed.issued} onClose={() => setRevealed(null)} />}
-    </div>
+    </>
   );
 }
