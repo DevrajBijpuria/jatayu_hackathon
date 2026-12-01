@@ -1,97 +1,172 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { getConflicts, type Conflict } from "@/lib/api";
+import { Suspense, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { useLocale, useTranslations } from "next-intl";
+import { CheckCircle2, ExternalLink, GitCompareArrows, Search } from "lucide-react";
+import PageHeader from "@/components/page-header";
+import StatusBadge from "@/components/status-badge";
+import { getConflicts, type Conflict, type ConflictSide } from "@/lib/api";
+import { formatDate, splitHighlight } from "@/lib/format";
 import { useUser } from "@/lib/user-context";
 
-const KIND_STYLES: Record<string, string> = {
-  value_mismatch: "bg-red-100 text-red-700",
-  scope_overlap: "bg-amber-100 text-amber-700",
-  default: "bg-slate-100 text-slate-600",
-};
+const AS_VERDICT = { resolved: "CONFLICT_RESOLVED", by_scope: "RESOLVED_BY_SCOPE", unresolved: "UNRESOLVED" } as const;
 
-export default function ConflictsPage() {
-  const { authHeaders } = useUser();
-  const [conflicts, setConflicts] = useState<Conflict[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [filter, setFilter] = useState("");
+function Side({ side, wins, other }: { side: ConflictSide; wins: boolean; other: ConflictSide }) {
+  const t = useTranslations("conflicts");
+  const locale = useLocale();
+  const isHindi = /[ऀ-ॿ]/.test(side.source_text);
+  // Highlight this side's value only where it differs from the other side.
+  const differs = side.value_text && side.value_text !== other.value_text;
+  return (
+    <div className={`flex flex-col gap-2 rounded-lg border p-4 ${wins ? "border-ok/60 bg-ok-soft/40" : "border-line bg-bg"}`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Link href={`/documents?focus=${encodeURIComponent(side.doc_id)}`} className="font-mono text-sm font-medium text-fg hover:underline">
+          {side.doc_id}
+        </Link>
+        {wins && (
+          <span className="badge bg-ok-soft text-ok">
+            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+            {t("applies")}
+          </span>
+        )}
+      </div>
+      <p className="text-xs text-subtle">
+        {[formatDate(side.effective_date, locale) ?? t("dateUnknown"), side.issuer ?? t("issuerUnknown")].join(" · ")}
+      </p>
+      {side.scope !== "*" && <p className="text-xs font-medium text-warn">{t("appliesTo", { scope: side.scope.replaceAll(";", ", ") })}</p>}
+      <p className="text-sm leading-relaxed text-fg" lang={isHindi ? "hi" : undefined}>
+        {splitHighlight(side.source_text, differs ? side.value_text : null).map((p, i) =>
+          p.hit ? <mark key={i} className="mark-diff">{p.part}</mark> : <span key={i}>{p.part}</span>,
+        )}
+      </p>
+      <Link
+        href={`/documents/view?doc=${encodeURIComponent(side.doc_id)}&clause=${encodeURIComponent(side.clause_id)}`}
+        className="mt-auto inline-flex items-center gap-1.5 self-start text-xs font-medium text-brand hover:underline"
+      >
+        <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+        {t("viewOriginal")}
+      </Link>
+    </div>
+  );
+}
+
+function ConflictsInner() {
+  const t = useTranslations("conflicts");
+  const tp = useTranslations("pages");
+  const tr = useTranslations("rules");
+  const tc = useTranslations("common");
+  const params = useSearchParams();
+  const { authHeaders, ready } = useUser();
+  const [conflicts, setConflicts] = useState<Conflict[] | null>(null);
+  const [error, setError] = useState(false);
+  const [search, setSearch] = useState("");
+  const [topic, setTopic] = useState(params.get("topic") ?? "");
+  const [status, setStatus] = useState("");
 
   useEffect(() => {
-    getConflicts(authHeaders())
-      .then(setConflicts)
-      .catch((e: unknown) =>
-        setError(e instanceof Error ? e.message : "Failed to load conflicts")
-      )
-      .finally(() => setLoading(false));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (!ready) return;
+    getConflicts(authHeaders()).then(setConflicts).catch(() => setError(true));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready]);
 
-  const visible = filter
-    ? conflicts.filter(
-        (c) =>
-          c.clause_a.includes(filter) ||
-          c.clause_b.includes(filter) ||
-          c.kind.includes(filter)
-      )
-    : conflicts;
+  useEffect(() => setTopic(params.get("topic") ?? ""), [params]);
 
+  const topics = useMemo(() => {
+    const m = new Map<string, string>();
+    conflicts?.forEach((c) => c.concept_id && m.set(c.concept_id, c.topic ?? c.concept_id));
+    return [...m.entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  }, [conflicts]);
+
+  const groups = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    const shown = (conflicts ?? []).filter(
+      (c) =>
+        (!topic || c.concept_id === topic) &&
+        (!status || c.resolution.status === status) &&
+        (!needle ||
+          [c.topic, c.a.doc_id, c.b.doc_id, c.a.doc_title, c.b.doc_title].some((s) => s?.toLowerCase().includes(needle))),
+    );
+    const m = new Map<string, Conflict[]>();
+    shown.forEach((c) => m.set(c.topic ?? "—", [...(m.get(c.topic ?? "—") ?? []), c]));
+    return [...m.entries()];
+  }, [conflicts, search, topic, status]);
+
+  const total = groups.reduce((n, [, cs]) => n + cs.length, 0);
   return (
-    <div className="max-w-5xl mx-auto space-y-5">
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-semibold text-slate-800">Detected Conflicts</h1>
-        <span className="text-sm text-slate-500">{visible.length} conflict{visible.length !== 1 ? "s" : ""}</span>
+    <>
+      <PageHeader title={tp("conflicts.title")} description={tp("conflicts.description")} />
+
+      <div className="card mb-6 flex flex-wrap items-end gap-4 p-4">
+        <div className="min-w-[16rem] flex-1">
+          <label htmlFor="conflict-search" className="label">{tc("search")}</label>
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-subtle" aria-hidden="true" />
+            <input id="conflict-search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t("searchPlaceholder")} className="input pl-9" />
+          </div>
+        </div>
+        <div>
+          <label htmlFor="conflict-topic" className="label">{t("topic")}</label>
+          <select id="conflict-topic" value={topic} onChange={(e) => setTopic(e.target.value)} className="input w-auto max-w-xs">
+            <option value="">{t("allTopics")}</option>
+            {topics.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
+        </div>
+        <div>
+          <label htmlFor="conflict-status" className="label">{t("status")}</label>
+          <select id="conflict-status" value={status} onChange={(e) => setStatus(e.target.value)} className="input w-auto">
+            <option value="">{t("allStatuses")}</option>
+            {(["resolved", "by_scope", "unresolved"] as const).map((s) => <option key={s} value={s}>{t(`resolution.${s}`)}</option>)}
+          </select>
+        </div>
       </div>
 
-      <input
-        type="text"
-        placeholder="Filter by clause ID or kind…"
-        value={filter}
-        onChange={(e) => setFilter(e.target.value)}
-        className="w-full max-w-sm border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-      />
-
-      {loading && <p className="text-sm text-slate-400">Loading…</p>}
-      {error && <p className="text-sm text-red-600">{error}</p>}
-
-      {!loading && !error && visible.length === 0 && (
-        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-6 text-center text-emerald-700 text-sm">
-          No conflicts detected — all accessible clauses are consistent.
+      {error && <p role="alert" className="card mb-6 border-bad/40 bg-bad-soft p-4 text-sm text-bad">{tc("loadError")}</p>}
+      {!conflicts && !error && <p className="text-sm text-subtle">{tc("loading")}</p>}
+      {conflicts && (
+        <p className="mb-4 text-sm text-subtle" aria-live="polite">{t("count", { count: total, topics: groups.length })}</p>
+      )}
+      {conflicts && total === 0 && (
+        <div className="card p-10 text-center">
+          <GitCompareArrows className="mx-auto mb-3 h-8 w-8 text-subtle" aria-hidden="true" />
+          <p className="text-sm text-subtle">{conflicts.length === 0 ? t("empty") : t("emptyFiltered")}</p>
         </div>
       )}
 
-      {visible.map((c) => (
-        <div
-          key={c.conflict_id}
-          className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-3"
-        >
-          <div className="flex items-center gap-3 flex-wrap">
-            <span
-              className={`text-xs font-semibold px-2 py-0.5 rounded-full ${
-                KIND_STYLES[c.kind] ?? KIND_STYLES.default
-              }`}
-            >
-              {c.kind.replace(/_/g, " ")}
-            </span>
-            <span className="text-xs text-slate-400">score {c.score?.toFixed(2)}</span>
-          </div>
+      <div className="space-y-8">
+        {groups.map(([label, cs], gi) => (
+          <section key={label} aria-labelledby={`topic-${gi}`}>
+            <h2 id={`topic-${gi}`} className="mb-3 flex items-center gap-2 text-lg font-semibold text-fg">
+              {label}
+              <span className="badge bg-muted text-subtle">{cs.length}</span>
+            </h2>
+            <div className="space-y-4">
+              {cs.map((c) => (
+                <article key={c.conflict_id} className="card p-4">
+                  <div className="mb-3 flex flex-wrap items-center gap-3">
+                    <StatusBadge status={AS_VERDICT[c.resolution.status]} />
+                    <span className="text-sm text-subtle">{tr(c.resolution.rule)}</span>
+                    <span className="ml-auto text-xs text-subtle">{t(`kind.${c.kind === "nli_contradiction" ? "nli" : "value"}`)}</span>
+                  </div>
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <Side side={c.a} other={c.b} wins={c.resolution.winner === c.a.clause_id} />
+                    <Side side={c.b} other={c.a} wins={c.resolution.winner === c.b.clause_id} />
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+        ))}
+      </div>
+    </>
+  );
+}
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {[
-              { id: c.clause_a, text: c.source_a },
-              { id: c.clause_b, text: c.source_b },
-            ].map(({ id, text }) => (
-              <div
-                key={id}
-                className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1"
-              >
-                <span className="text-xs font-mono text-slate-500">{id}</span>
-                <p className="text-sm text-slate-700 leading-relaxed line-clamp-4">{text}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      ))}
-    </div>
+export default function ConflictsPage() {
+  return (
+    <Suspense>
+      <ConflictsInner />
+    </Suspense>
   );
 }
