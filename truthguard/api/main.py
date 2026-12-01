@@ -5,8 +5,8 @@ ENABLE_SSO=false mode: X-User header with 'employee' or 'admin'.
 from __future__ import annotations
 
 import os
-from datetime import date
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -14,8 +14,9 @@ from pydantic import BaseModel
 
 from truthguard import config
 from truthguard.api.users import build_router as build_users_router
+from truthguard.api.views import build_router as build_views_router
 from truthguard.auth.keycloak_admin import KeycloakError
-from truthguard.contracts import User, Verdict
+from truthguard.contracts import Clause, User
 from truthguard.db.conn import get_conn
 
 app = FastAPI(title="TruthGuard API", version="0.1.0")
@@ -73,6 +74,7 @@ def require_admin(user: User = Depends(get_current_user)) -> User:
 
 
 app.include_router(build_users_router(require_admin))
+app.include_router(build_views_router(get_current_user))
 
 
 @app.exception_handler(KeycloakError)
@@ -80,16 +82,54 @@ def _keycloak_error(_request: Request, exc: KeycloakError) -> JSONResponse:
     return JSONResponse(status_code=exc.status, content={"detail": exc.message})
 
 
-# ── Request / response models ─────────────────────────────────────────────────
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
-class AskRequest(BaseModel):
-    question: str
-    as_of: date | None = None
+_CLAUSE_COLS = (
+    "c.clause_id, c.doc_id, c.source_text, c.language, c.text_en, c.concept_id, c.subject, "
+    "c.clause_type, c.value_num, c.value_unit, c.value_text, c.condition_text, c.scope, c.issuer, "
+    "c.authority_rank, c.effective_date, c.supersedes, c.access_level, c.extract_conf, c.status, d.title"
+)
 
 
-class AskResponse(BaseModel):
-    verdict: Verdict
-    shown_sources: list[dict[str, Any]] = []
+def _clause_rows(cur: Any, clause_ids: list[str]) -> dict[str, tuple[Clause, str | None]]:
+    """clause_id -> (Clause, document title)."""
+    if not clause_ids:
+        return {}
+    rows = cur.execute(
+        f"SELECT {_CLAUSE_COLS} FROM clauses c JOIN documents d ON d.doc_id = c.doc_id "
+        f"WHERE c.clause_id IN ({','.join('?' * len(clause_ids))})",
+        clause_ids,
+    ).fetchall()
+    out = {}
+    for r in rows:
+        out[r[0]] = (Clause(
+            clause_id=r[0], doc_id=r[1], source_text=r[2], language=r[3], text_en=r[4],
+            concept_id=r[5], subject=r[6], clause_type=r[7],
+            value_num=float(r[8]) if r[8] is not None else None, value_unit=r[9], value_text=r[10],
+            condition_text=r[11], scope=r[12] or "*", issuer=r[13],
+            authority_rank=int(r[14]) if r[14] is not None else None, effective_date=r[15],
+            supersedes=r[16], access_level=r[17] or "all",
+            extract_conf=float(r[18]) if r[18] is not None else None, status=r[19] or "active",
+        ), r[20])
+    return out
+
+
+def _doc_summary(cur: Any, doc_id: str) -> dict[str, Any]:
+    """What one ingested circular produced: clauses, conflicts involving it, open review items."""
+    clauses = cur.execute("SELECT count(*) FROM clauses WHERE doc_id = ?", [doc_id]).fetchone()[0]
+    conflicts = cur.execute(
+        "SELECT count(*) FROM conflicts cf JOIN clauses a ON a.clause_id = cf.clause_a "
+        "JOIN clauses b ON b.clause_id = cf.clause_b WHERE a.doc_id = ? OR b.doc_id = ?",
+        [doc_id, doc_id],
+    ).fetchone()[0]
+    review = cur.execute(
+        "SELECT count(*) FROM review_queue r LEFT JOIN clauses c ON c.clause_id = r.clause_id "
+        "WHERE r.resolved_at IS NULL AND (c.doc_id = ? OR r.item_id IN (?, ?, ?))",
+        [doc_id, f"md-{doc_id}", f"mi-{doc_id}", f"inj-{doc_id}"],
+    ).fetchone()[0]
+    title = cur.execute("SELECT title FROM documents WHERE doc_id = ?", [doc_id]).fetchone()
+    return {"doc_id": doc_id, "title": title[0] if title else None,
+            "clauses": clauses, "conflicts": conflicts, "needs_review": review}
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -99,39 +139,13 @@ def me(user: User = Depends(get_current_user)) -> User:
     return user
 
 
-@app.post("/ask")
-def ask(body: AskRequest, user: User = Depends(get_current_user)) -> AskResponse:
-    if not user.access_levels:
-        raise HTTPException(status_code=403, detail="Your account has no document access level. Ask an admin.")
-    from truthguard.config import ensure_dirs
-    ensure_dirs()
-
-    from truthguard.pipeline.graph import ask as _ask
-    verdict = _ask(body.question, user, body.as_of)
-
-    # Fetch source texts for the shown sources
-    conn = get_conn()
-    sources: list[dict[str, Any]] = []
-    for clause_id in verdict.shown_sources:
-        row = conn.execute(
-            "SELECT clause_id, source_text, doc_id, effective_date FROM clauses WHERE clause_id = ?",
-            [clause_id],
-        ).fetchone()
-        if row:
-            sources.append(
-                {"clause_id": row[0], "source_text": row[1], "doc_id": row[2], "effective_date": str(row[3])}
-            )
-
-    return AskResponse(verdict=verdict, shown_sources=sources)
-
-
 @app.post("/ingest")
 def ingest(
     files: list[UploadFile],
     access_level: str = "all",
     force: bool = False,
     user: User = Depends(require_admin),
-) -> dict[str, list[str]]:
+) -> dict[str, Any]:
     import tempfile
     from pathlib import Path
 
@@ -145,7 +159,8 @@ def ingest(
         paths.append(str(dest))
 
     doc_ids = ingest_phase.run(paths, access_level, force=force)
-    return {"doc_ids": doc_ids}
+    cur = get_conn().cursor()
+    return {"doc_ids": doc_ids, "files": [_doc_summary(cur, d) for d in doc_ids]}
 
 
 @app.get("/conflicts")
@@ -153,49 +168,90 @@ def list_conflicts(
     concept_id: str | None = None,
     user: User = Depends(get_current_user),
 ) -> list[dict[str, Any]]:
+    """Pre-computed conflicts the user may fully see, with both clauses and how the rules settle them."""
     if not user.access_levels:
         return []
-    conn = get_conn()
-    query = """
-        SELECT cf.conflict_id, cf.clause_a, cf.clause_b, cf.kind, cf.score,
-               ca.source_text, cb.source_text, ca.access_level, cb.access_level
+    from truthguard.resolve.impl import decide
+
+    cur = get_conn().cursor()
+    p = ",".join("?" * len(user.access_levels))
+    query = f"""
+        SELECT cf.conflict_id, cf.kind, cf.score, cf.clause_a, cf.clause_b, a.concept_id, k.label
         FROM conflicts cf
-        JOIN clauses ca ON ca.clause_id = cf.clause_a
-        JOIN clauses cb ON cb.clause_id = cf.clause_b
-        WHERE ca.access_level IN ({p})
-          AND cb.access_level IN ({p})
-    """.format(p=",".join("?" * len(user.access_levels)))
-
-    params = user.access_levels + user.access_levels
+        JOIN clauses a ON a.clause_id = cf.clause_a
+        JOIN clauses b ON b.clause_id = cf.clause_b
+        LEFT JOIN concepts k ON k.concept_id = a.concept_id
+        WHERE a.status = 'active' AND b.status = 'active'
+          AND a.access_level IN ({p}) AND b.access_level IN ({p})
+    """
+    params: list[Any] = user.access_levels + user.access_levels
     if concept_id:
-        query += " AND ca.concept_id = ?"
+        query += " AND a.concept_id = ?"
         params.append(concept_id)
+    rows = cur.execute(query + " ORDER BY k.label, cf.conflict_id", params).fetchall()
+    clauses = _clause_rows(cur, sorted({r[3] for r in rows} | {r[4] for r in rows}))
 
-    rows = conn.execute(query, params).fetchall()
-    return [
-        {
-            "conflict_id": r[0],
-            "clause_a": r[1],
-            "clause_b": r[2],
-            "kind": r[3],
-            "score": r[4],
-            "source_a": r[5],
-            "source_b": r[6],
-        }
-        for r in rows
-    ]
+    def side(cid: str) -> dict[str, Any]:
+        c, title = clauses[cid]
+        return {"clause_id": cid, "doc_id": c.doc_id, "doc_title": title, "source_text": c.source_text,
+                "value_text": c.value_text, "value_num": c.value_num, "value_unit": c.value_unit,
+                "scope": c.scope, "effective_date": c.effective_date.isoformat() if c.effective_date else None,
+                "issuer": c.issuer}
+
+    out = []
+    for r in rows:
+        a, b = clauses[r[3]][0], clauses[r[4]][0]
+        if a.scope != b.scope:
+            resolution = {"status": "by_scope", "rule": "scope", "winner": None}
+        else:
+            d = decide(a, b, None)
+            resolution = {"status": "resolved" if d.winner else "unresolved", "rule": d.rule,
+                          "winner": d.winner, "explanation": d.explanation}
+        out.append({"conflict_id": r[0], "kind": r[1], "score": r[2], "concept_id": r[5],
+                    "topic": r[6] or r[5], "a": side(r[3]), "b": side(r[4]), "resolution": resolution})
+    return out
 
 
 @app.get("/review")
 def review_queue(user: User = Depends(require_admin)) -> list[dict[str, Any]]:
-    conn = get_conn()
-    rows = conn.execute(
-        "SELECT item_id, clause_id, reason, missing_fields, created_at FROM review_queue WHERE resolved_at IS NULL"
+    """Open review items with the circular, clause text and whether they block a real conflict."""
+    cur = get_conn().cursor()
+    rows = cur.execute(
+        "SELECT r.item_id, r.clause_id, r.reason, r.missing_fields, r.created_at, c.source_text, c.doc_id "
+        "FROM review_queue r LEFT JOIN clauses c ON c.clause_id = r.clause_id WHERE r.resolved_at IS NULL"
     ).fetchall()
-    return [
-        {"item_id": r[0], "clause_id": r[1], "reason": r[2], "missing_fields": r[3], "created_at": str(r[4])}
-        for r in rows
-    ]
+    conflict_clauses = {cid for pair in cur.execute("SELECT clause_a, clause_b FROM conflicts").fetchall()
+                        for cid in pair}
+    conflict_docs = {r[0] for r in cur.execute(
+        "SELECT DISTINCT c.doc_id FROM clauses c JOIN conflicts cf ON c.clause_id IN (cf.clause_a, cf.clause_b)"
+    ).fetchall()}
+    titles = dict(cur.execute("SELECT doc_id, title FROM documents").fetchall())
+
+    items = []
+    for item_id, clause_id, reason, missing, created, text, doc_id in rows:
+        concept = None
+        if reason == "new_concept" and item_id.startswith("concept-"):
+            cid = item_id.removeprefix("concept-")
+            k = cur.execute(
+                "SELECT k.label, count(c.clause_id), any_value(c.source_text), any_value(c.doc_id) "
+                "FROM concepts k LEFT JOIN clauses c ON c.concept_id = k.concept_id "
+                "WHERE k.concept_id = ? GROUP BY k.label", [cid],
+            ).fetchone()
+            concept = {"concept_id": cid, "label": k[0] if k else cid, "clauses": k[1] if k else 0}
+            text, doc_id = (k[2], k[3]) if k else (None, None)
+        elif doc_id is None and item_id[:3] in ("md-", "mi-"):
+            doc_id = item_id[3:]
+        elif doc_id is None and item_id.startswith("inj-"):
+            doc_id = item_id[4:]
+        blocks = clause_id in conflict_clauses or (clause_id is None and doc_id in conflict_docs
+                                                   and reason in ("missing_date", "missing_issuer"))
+        items.append({
+            "item_id": item_id, "clause_id": clause_id, "reason": reason, "missing_fields": missing,
+            "created_at": created.isoformat() if created else None, "clause_text": text,
+            "doc_id": doc_id, "doc_title": titles.get(doc_id), "concept": concept, "blocks_conflict": blocks,
+        })
+    items.sort(key=lambda i: (not i["blocks_conflict"], i["created_at"] or ""))
+    return items
 
 
 _REVIEW_ALLOWED_FIELDS = frozenset({
@@ -203,13 +259,21 @@ _REVIEW_ALLOWED_FIELDS = frozenset({
 })
 
 
+def _close_review(cur: Any, item_ids: list[str], user: User) -> None:
+    cur.execute(
+        f"UPDATE review_queue SET resolved_at = ?, resolved_by = ? "
+        f"WHERE item_id IN ({','.join('?' * len(item_ids))}) AND resolved_at IS NULL",
+        [datetime.utcnow(), user.user_id, *item_ids],
+    )
+
+
 @app.post("/review/{item_id}")
 def resolve_review_item(
     item_id: str,
     body: dict[str, Any],
     user: User = Depends(require_admin),
-) -> dict[str, str]:
-    from datetime import datetime
+) -> dict[str, Any]:
+    from truthguard.resolve.impl import _recompute_conflicts
 
     conn = get_conn()
     row = conn.execute(
@@ -218,9 +282,31 @@ def resolve_review_item(
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Review item not found or already resolved.")
-    clause_id: str = row[0]
-
+    clause_id: str | None = row[0]
     updates = {k: v for k, v in body.items() if k in _REVIEW_ALLOWED_FIELDS}
+
+    if clause_id is None:
+        # Document-level item (missing date / issuer): fix the circular and every clause in it.
+        doc_id = item_id[3:] if item_id[:3] in ("md-", "mi-") else None
+        if doc_id and updates.get("effective_date"):
+            conn.execute("UPDATE documents SET issued_date = ? WHERE doc_id = ?", [updates["effective_date"], doc_id])
+            conn.execute("UPDATE clauses SET effective_date = ? WHERE doc_id = ? AND effective_date IS NULL",
+                         [updates["effective_date"], doc_id])
+        if doc_id and updates.get("issuer"):
+            rank = updates.get("authority_rank") or (conn.execute(
+                "SELECT authority_rank FROM authority_config WHERE issuer = ?", [updates["issuer"]]
+            ).fetchone() or [None])[0]
+            conn.execute("UPDATE documents SET issuer = ? WHERE doc_id = ?", [updates["issuer"], doc_id])
+            conn.execute("UPDATE clauses SET issuer = ?, authority_rank = ? WHERE doc_id = ?",
+                         [updates["issuer"], rank, doc_id])
+        if doc_id:
+            for (concept,) in conn.execute(
+                "SELECT DISTINCT concept_id FROM clauses WHERE doc_id = ? AND concept_id IS NOT NULL", [doc_id]
+            ).fetchall():
+                _recompute_conflicts(conn, concept)
+        _close_review(conn, [item_id], user)
+        return {"status": "resolved", "clause_id": None, "doc_id": doc_id}
+
     if updates:
         set_sql = ", ".join(f"{k} = ?" for k in updates)
         conn.execute(
@@ -246,17 +332,44 @@ def resolve_review_item(
             except Exception:
                 pass
 
-    # Recompute conflicts for the concept
-    from truthguard.resolve.impl import _recompute_conflicts
     concept_row = conn.execute("SELECT concept_id FROM clauses WHERE clause_id = ?", [clause_id]).fetchone()
     if concept_row and concept_row[0]:
         _recompute_conflicts(conn, concept_row[0])
 
-    conn.execute(
-        "UPDATE review_queue SET resolved_at = ?, resolved_by = ? WHERE item_id = ?",
-        [datetime.utcnow(), user.user_id, item_id],
-    )
+    _close_review(conn, [item_id], user)
     return {"status": "resolved", "clause_id": clause_id}
+
+
+class TopicAction(BaseModel):
+    action: Literal["approve", "merge"]
+    concept_ids: list[str]
+    target: str | None = None
+
+
+@app.post("/review/topics/bulk")
+def review_topics(body: TopicAction, user: User = Depends(require_admin)) -> dict[str, Any]:
+    """New topics: approve them as they are, or merge them into an existing topic."""
+    from truthguard.resolve.impl import _recompute_conflicts
+
+    if not body.concept_ids:
+        raise HTTPException(status_code=422, detail="Choose at least one topic.")
+    conn = get_conn()
+    ids = body.concept_ids
+    ph = ",".join("?" * len(ids))
+    if body.action == "merge":
+        if not body.target or body.target in ids:
+            raise HTTPException(status_code=422, detail="Choose a different topic to merge into.")
+        target = conn.execute("SELECT synonyms FROM concepts WHERE concept_id = ?", [body.target]).fetchone()
+        if not target:
+            raise HTTPException(status_code=404, detail="Topic to merge into was not found.")
+        labels = [r[0] for r in conn.execute(f"SELECT label FROM concepts WHERE concept_id IN ({ph})", ids).fetchall()]
+        synonyms = ";".join(s for s in [target[0] or "", *(lb.lower() for lb in labels)] if s)
+        conn.execute("UPDATE concepts SET synonyms = ? WHERE concept_id = ?", [synonyms, body.target])
+        conn.execute(f"UPDATE clauses SET concept_id = ? WHERE concept_id IN ({ph})", [body.target, *ids])
+        conn.execute(f"DELETE FROM concepts WHERE concept_id IN ({ph})", ids)
+        _recompute_conflicts(conn, body.target)
+    _close_review(conn, [f"concept-{i}" for i in ids], user)
+    return {"status": "done", "action": body.action, "topics": len(ids)}
 
 
 @app.get("/audit/{log_id}")
@@ -346,22 +459,37 @@ def debug_clause_full(clause_id: str, user: User = Depends(require_admin)) -> di
 
 
 @app.post("/connectors/{name}/sync")
-def connector_sync(name: str, user: User = Depends(require_admin)) -> dict[str, str]:
+def connector_sync(name: str, user: User = Depends(require_admin)) -> dict[str, Any]:
+    from truthguard.connectors.sync import build_connectors
+
     if not config.ENABLE_CONNECTORS:
-        raise HTTPException(status_code=501, detail="Connectors are disabled (ENABLE_CONNECTORS=false).")
-    # TODO(phase1): real connector sync
-    return {"status": "not_implemented"}
+        raise HTTPException(status_code=409, detail="Connectors are switched off on this server.")
+    connector = build_connectors().get(name)
+    if connector is None:
+        raise HTTPException(status_code=409, detail="This connector is not connected yet.")
+    conn = get_conn()
+    doc_ids = connector.sync(conn)
+    cur = conn.cursor()
+    return {"status": "ok", "doc_ids": doc_ids, "files": [_doc_summary(cur, d) for d in doc_ids]}
 
 
 @app.get("/connectors")
 def connector_status(user: User = Depends(require_admin)) -> list[dict[str, Any]]:
-    if not config.ENABLE_CONNECTORS:
-        raise HTTPException(status_code=501, detail="Connectors are disabled (ENABLE_CONNECTORS=false).")
-    conn = get_conn()
-    rows = conn.execute(
+    """Folder, SharePoint and Email cards: switched on, connected, and the last sync result."""
+    from truthguard.connectors.sync import build_connectors
+
+    connected = build_connectors() if config.ENABLE_CONNECTORS else {}
+    state = {r[0]: r for r in get_conn().cursor().execute(
         "SELECT connector, cursor, last_run_at, last_status FROM connector_state"
-    ).fetchall()
+    ).fetchall()}
     return [
-        {"connector": r[0], "cursor": r[1], "last_run_at": str(r[2]), "last_status": r[3]}
-        for r in rows
+        {
+            "connector": name,
+            "enabled": config.ENABLE_CONNECTORS,
+            "connected": name in connected,
+            "location": config.INBOX_DIR if name == "folder" else None,
+            "last_run_at": str(state[name][2]) if name in state and state[name][2] else None,
+            "last_status": state[name][3] if name in state else None,
+        }
+        for name in ("sharepoint", "email", "folder")
     ]
