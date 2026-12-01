@@ -134,9 +134,9 @@ def remove_from_group(user_id: str, name: str) -> None:
     _call("DELETE", f"/users/{user_id}/groups/{group_id(name)}")
 
 
-def set_temporary_password(user_id: str, password: str) -> None:
-    """Keycloak forces the user to choose a new password at next sign-in."""
-    _call("PUT", f"/users/{user_id}/reset-password", json={"type": "password", "value": password, "temporary": True})
+def set_temporary_password(user_id: str, password: str, temporary: bool = True) -> None:
+    """With temporary=True Keycloak forces the user to choose a new password at next sign-in."""
+    _call("PUT", f"/users/{user_id}/reset-password", json={"type": "password", "value": password, "temporary": temporary})
 
 
 def send_password_email(user_id: str) -> None:
