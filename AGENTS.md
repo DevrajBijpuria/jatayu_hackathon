@@ -165,7 +165,7 @@ truthguard/                      # repo root
 ├── README.md
 ├── .env.example
 ├── pyproject.toml
-├── Makefile                     # make setup / ingest / sync / ask / test / eval / api / sso / bootstrap-admin
+├── Makefile                     # make setup / ingest / sync / ask / test / eval / api / sso / bootstrap-admin / demo-users / web
 ├── docker-compose.yml           # keycloak (SSO) + mailpit (test inbox) for local development
 ├── infra/keycloak/realm.json    # realm export, no secrets (secrets are ${ENV} placeholders)
 ├── infra/keycloak/themes/truthguard/  # TruthGuard look for Keycloak's login pages
@@ -446,14 +446,21 @@ def run(state: TGState) -> TGState: ...    # fills verdict, writes review_queue 
 
 | Method | Path | Body / params | Returns |
 |---|---|---|---|
-| POST | `/ask` | `{question, as_of?}` | `Verdict` + sources |
-| POST | `/ingest` | multipart files, `access_level` (admin only) | `{doc_ids}` |
-| GET | `/conflicts` | `concept_id?` | list of conflicts with both clauses (only clauses the user may see) |
-| GET | `/review` | — (admin only) | open review items |
-| POST | `/review/{item_id}` | fields to fix, e.g. `{effective_date, issuer, supersedes}` (admin only) | updated clause; recomputes conflicts for its concept |
+| POST | `/ask` | `{question, as_of?}` | `{verdict, shown_sources, lineage, concept_id, trace}`; sources carry their role (applies / superseded), lineage is one entry per circular in the rule's family |
+| POST | `/ask/stream` | `{question, as_of?}` | server-sent events: `step` as each LangGraph node really finishes (`running` / `done` / `skipped`), then `result` (same body as `/ask`) or `error` |
+| GET | `/overview` | — | counts (circulars, conflicts, open review items for admins, questions this week), recently superseded circulars, the user's recent questions |
+| GET | `/circulars` | — | documents the user may see, with `superseded_by` / `supersedes` lineage |
+| GET | `/topics` | — | concepts with visible clauses (for search) |
+| GET | `/documents/{doc_id}/original` | — | the stored original file (access-checked) |
+| GET | `/clauses/{clause_id}/page` | — | `{page, text}`: the PDF page where the clause starts (null for text files) |
+| POST | `/ingest` | multipart files, `access_level` (admin only) | `{doc_ids, files}`; `files` = per circular `{clauses, conflicts, needs_review}` |
+| GET | `/conflicts` | `concept_id?` | conflicts with both clauses (values, dates, issuers) and the rules' resolution of the pair; only clauses the user may see |
+| GET | `/review` | — (admin only) | open review items with circular, clause text, new-topic details and `blocks_conflict`, blocking items first |
+| POST | `/review/{item_id}` | fields to fix, e.g. `{effective_date, issuer}` (admin only) | fixes the clause, or for document-level items the circular and all its clauses; recomputes conflicts |
+| POST | `/review/topics/bulk` | `{action: approve|merge, concept_ids, target?}` (admin only) | approves new topics, or merges them into an existing topic |
 | GET | `/audit/{log_id}` | — (own logs, or any log for admin) | full trace for export |
-| POST | `/connectors/{name}/sync` | — (admin only) | runs one sync now |
-| GET | `/connectors` | — (admin only) | `connector_state` rows |
+| POST | `/connectors/{name}/sync` | — (admin only) | runs one sync of `folder`, `sharepoint` or `email` now; per-file summary |
+| GET | `/connectors` | — (admin only) | one card per connector: switched on, connected (settings filled in), last sync and status |
 | GET | `/me` | — | the current `User` |
 | GET | `/users` | `search?` (admin only) | users with `access_group`, `is_admin`, `enabled` |
 | POST | `/users` | `{name, email, access_group}` (admin only) | `{user, temporary_password, email_sent}`; the password is returned only here, once |
@@ -509,24 +516,14 @@ Each phase lists: **Goal**, **Inputs → Outputs**, **How it works** (step by st
    Resolve each reference to a real `clause_id` (match document number + section). Set `supersedes` and `supersedes_conf` (regex match = 0.95, LLM-only = 0.6). Links with confidence < 0.8 → `review_queue` (`uncertain_supersedes`).
 6. **Grounding check** (mandatory):
    - Normalise numbers in `source_text` (`3,000`, `3000`, `Rs. 3,000`, `₹3k`, `three thousand`, Indian lakh/crore formats, **Devanagari digits `०–९`**, **Hindi number words** such as `तीन हज़ार`, `पाँच लाख`, `दो करोड़`, and `रु.`/`रुपये`) and check `value_num` is among them. Put this normaliser in `truthguard/lang/` so Phases 2–4 reuse it. If not → `status='rejected'` for that extraction and retry once; if it fails again → `needs_review` (`grounding_failed`).
-   - **Second extraction** with a different prompt (`prompts/extract_clause_check.md`) or the other model size. If `value_num`, `effective_date` or `scope` disagree → `extract_conf=0.5`, `needs_review` (`extraction_disagreement`). If they agree and grounding passed → `extract_conf=1.0`.
-7. **Semantic layer.** Map the free-text concept to `concepts.concept_id`: exact/synonym match first (English and Hindi synonyms), then embedding similarity (cosine ≥ 0.80, multilingual embeddings) against concept labels + synonyms, then LLM choice among the top 5. A Hindi clause and an English clause about the same rule **must** get the same `concept_id`, or their conflict will be missed. If nothing fits, create a new concept and add a `review_queue` item so an admin can merge it.
+   - **Second extraction** with a different prompt (`prompts/extract_clause_check.md`) or the other model size. If `value_num` disagrees, or both readings give an `effective_date` and the parsed dates differ → `extract_conf=0.5`, `needs_review` (`extraction_disagreement`). If they agree and grounding passed → `extract_conf=1.0`. (Scope and raw date strings are free text — "per account holder" vs "per week per account holder" — so comparing them as strings flagged correct clauses and hid them from search.)
+   - LLM calls during ingest back off and retry on errors (hosted models rate-limit long ingests); a call that still fails is logged, never silently stored as an empty extraction.
+7. **Semantic layer.** Map the free-text concept to `concepts.concept_id`: exact/synonym match first (English and Hindi synonyms), then embedding similarity (cosine ≥ 0.80, multilingual embeddings) against concept labels + synonyms, then LLM choice among the top 5. Word-overlap matching ignores function words. A Hindi clause and an English clause about the same rule **must** get the same `concept_id`, or their conflict will be missed. If nothing fits **and the clause states a value**, create a new concept and add a `review_queue` item so an admin can merge it; unmatched clauses without a value (applicability, effective-date and supersession sentences) keep no concept, so they do not flood the queue.
 8. **Fill authority.** `authority_rank` from `authority_config` by issuer. Unknown issuer → `NULL` (Phase 5 will abstain if it needs this field).
 9. **Missing data.** If `effective_date` or `issuer` is missing, keep the clause `active` (it can still be retrieved and shown) and add a `review_queue` item (`missing_date` / `missing_issuer`).
 10. **Index.** Embed `source_text` into FAISS (normalised vectors, inner product) and add to BM25. Store the `clause_id` ↔ vector id map.
 11. **Conflict pre-index.**
-    - Quantitative/conditional (SQL):
-      ```sql
-      INSERT INTO conflicts
-      SELECT a.clause_id || '|' || b.clause_id, a.clause_id, b.clause_id, 'value_mismatch', 1.0, now()
-      FROM clauses a JOIN clauses b
-        ON a.concept_id = b.concept_id
-       AND coalesce(a.subject,'') = coalesce(b.subject,'')
-       AND a.clause_id < b.clause_id
-      WHERE a.status = 'active' AND b.status = 'active'
-        AND a.value_num IS NOT NULL AND b.value_num IS NOT NULL
-        AND a.value_num <> b.value_num;
-      ```
+    - Quantitative/conditional (`ingest.impl.rebuild_value_conflicts`, also used by the review loop): two active clauses conflict when they share `concept_id`, name the **same subject** and state different `value_num`, and are not translations of each other. Subjects are free text from the LLM ("Managers" in one circular, "manager" in the next), so they are compared as sets of singular content words, and a narrower phrasing matches a broader one (`lang.same_subject`: "account holder" = "savings bank account holders"). Exact string equality missed most real conflicts.
       (Pairs with different scopes are still recorded; Phase 5 decides whether scope separates them.)
       Before inserting, delete existing rows in `conflicts` for the affected concepts, so re-ingesting never creates duplicates.
     - Qualitative: for every pair of active clauses with the same `concept_id`, run the NLI model in both directions; record `nli_contradiction` if max contradiction probability ≥ 0.80. Pairs in different languages are compared directly with the multilingual NLI model. Skip pairs that are translations of each other.
@@ -730,13 +727,12 @@ Each phase lists: **Goal**, **Inputs → Outputs**, **How it works** (step by st
 - The audit log records the real user id and name.
 - Pointing at Microsoft Entra ID instead of Keycloak must need only `.env` changes for sign-in; user management is Keycloak-specific.
 
-**UI (`web/`, Next.js + shadcn/ui)** — three screens:
-1. **Ask:** question box (accepts English, Hindi and Hinglish), optional "as of" date picker, the signed-in user's name and role (or a user switcher when `ENABLE_SSO=false`). Shows the status badge (green Supported, amber Conflict resolved / Resolved by scope, red Unresolved), the answer, source passages side by side with the deciding text highlighted, the rule that decided, and an expandable step-by-step trace (Retrieve → Draft → Critic → Resolve).
-2. **Conflicts:** the pre-computed conflict list from Phase 1.
-3. **Review queue (admin):** open items, a form to fill missing fields, "Save and re-check".
-4. **Connectors (admin):** status of each connector (`connector_state`), last sync time, "Sync now".
-5. **Login (`/login`):** TruthGuard-branded page with a "Sign in" button that starts the Keycloak sign-in. The header shows the signed-in user's name, access level and Sign out.
-6. **Users (admin, hidden for everyone else):** table with search, "New user" dialog, access-level dropdown described in plain words ("Can see: everyday policies + compliance documents"), admin flag, enable/disable, "Reset password", a one-time temporary-password reveal with a copy button, and the admin activity trail.
+**UI (`web/`, Next.js + Tailwind, "TruthGuard for EPFO")**
+- **Design system:** colour tokens are CSS variables in `web/app/globals.css` (navy brand, saffron accent for primary actions, separate status colours: green Supported, amber Conflict resolved / Resolved by scope, red Unresolved), mapped in `tailwind.config.ts`; light and dark themes follow the system setting with a manual toggle. IBM Plex Sans / Sans Devanagari / Mono via `next/font`. Icons: `lucide-react` only. Motion is short and switched off under `prefers-reduced-motion`. TruthGuard's own logo mark (`components/logo.tsx`); the EPFO logo and the State Emblem are not used anywhere.
+- **Language:** every UI string is in `web/messages/en.json` and `hi.json` (next-intl, locale in the `NEXT_LOCALE` cookie, no URL prefix). The Hindi file is a draft marked in its `_meta` block as needing native-speaker review.
+- **Shell:** collapsible sidebar with count badges (Conflicts, Review Queue); top bar with Ctrl+K search (circulars, topics, pages, past questions), English/हिन्दी toggle, theme toggle, the user's name, access level, admin badge and Sign out. Every page has a title and a one-line description.
+- **Screens:** Overview (home: figures, recently superseded circulars, recent questions) · Ask (EPFO example questions, live step trace from `/ask/stream`, answer with deciding rule, side-by-side sources, lineage timeline, "View original", exportable audit trail) · Conflicts (grouped by topic, side by side, filters) · Circulars (status and lineage; `/documents/view` shows the original with the clause highlighted) · Review Queue (admin; reason tabs, blocking items first, bulk approve/merge for new topics) · Connectors & Ingest (admin; SharePoint / Email / Folder cards, drag-and-drop upload with a per-file summary) · Users (admin) · Login.
+- **Checks:** `web/e2e/screens.spec.ts` (Playwright) captures every screen at 1366×768 and 1920×1080, light/dark, English/Hindi into `docs/screenshots/`, and fails on serious or critical axe findings or console errors. Run the demo from a production build: `make web`.
 
 For Hindi clauses, show the original Devanagari text and, below it, the English translation (`text_en`) clearly labelled "Translation". Highlight the deciding text in the original.
 

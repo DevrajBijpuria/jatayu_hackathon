@@ -63,21 +63,21 @@ function SourceCard({ card, onSynced }: { card: ConnectorCard; onSynced: () => v
   const failed = card.last_status && card.last_status !== "ok";
   return (
     <article className="card flex flex-col gap-4 p-5" aria-labelledby={`src-${card.connector}`}>
-      <div className="flex items-start gap-3">
-        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand">
-          <Icon className="h-5 w-5" aria-hidden="true" />
-        </span>
-        <div className="min-w-0 flex-1">
+      <div>
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand">
+            <Icon className="h-5 w-5" aria-hidden="true" />
+          </span>
           <h2 id={`src-${card.connector}`} className="text-base font-semibold text-fg">{t(`${card.connector}.name`)}</h2>
-          <p className="text-sm text-subtle">{t(`${card.connector}.description`)}</p>
+          <span
+            className={`badge ml-auto ${
+              state === "connected" ? (failed ? "bg-bad-soft text-bad" : "bg-ok-soft text-ok") : "bg-muted text-subtle"
+            }`}
+          >
+            {state === "connected" && failed ? t("status.error") : t(`status.${state}`)}
+          </span>
         </div>
-        <span
-          className={`badge ${
-            state === "connected" ? (failed ? "bg-bad-soft text-bad" : "bg-ok-soft text-ok") : "bg-muted text-subtle"
-          }`}
-        >
-          {state === "connected" && failed ? t("status.error") : t(`status.${state}`)}
-        </span>
+        <p className="mt-2 text-sm text-subtle">{t(`${card.connector}.description`)}</p>
       </div>
 
       {state === "connected" ? (
@@ -95,7 +95,7 @@ function SourceCard({ card, onSynced }: { card: ConnectorCard; onSynced: () => v
       ) : (
         <div className="rounded-lg bg-bg p-4">
           <p className="mb-2 text-sm font-medium text-fg">{t(state === "off" ? "switchOnTitle" : "setupTitle")}</p>
-          <ol className="list-decimal space-y-1 pl-5 text-sm text-subtle">
+          <ol className="list-decimal space-y-1 pl-5 text-sm text-subtle [overflow-wrap:anywhere]">
             {(t.raw(state === "off" ? "switchOnSteps" : `${card.connector}.setup`) as string[]).map((s) => (
               <li key={s}>{s}</li>
             ))}
@@ -261,7 +261,7 @@ export default function ConnectorsPage() {
     <>
       <PageHeader title={tp("connectors.title")} description={tp("connectors.description")} />
       {error && <p role="alert" className="card mb-6 border-bad/40 bg-bad-soft p-4 text-sm text-bad">{tc("loadError")}</p>}
-      <div className="mb-6 grid gap-4 lg:grid-cols-3">
+      <div className="mb-6 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {cards?.map((c) => <SourceCard key={c.connector} card={c} onSynced={reload} />)}
       </div>
       <Upload />
