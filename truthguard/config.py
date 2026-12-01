@@ -89,9 +89,10 @@ RERANK_TOP_K: int = 5
 USE_BASELINE: dict[str, bool] = {
     "ingest": _bool("BASELINE_INGEST", False),
     "retrieve": _bool("BASELINE_RETRIEVE", False),
-    "synthesize": _bool("BASELINE_SYNTHESIZE", True),
-    "critic": _bool("BASELINE_CRITIC", True),
-    "resolve": _bool("BASELINE_RESOLVE", True),
+    # The placeholder critic finds nothing, so every answer would be SUPPORTED.
+    "synthesize": _bool("BASELINE_SYNTHESIZE", False),
+    "critic": _bool("BASELINE_CRITIC", False),
+    "resolve": _bool("BASELINE_RESOLVE", False),
 }
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

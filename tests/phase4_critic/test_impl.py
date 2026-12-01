@@ -183,10 +183,10 @@ class TestNli:
         assert len(result) > 0
 
     def test_fallback_on_missing_model(self):
-        """If the NLI model raises, we get a neutral fallback."""
+        """If the NLI model raises, we get a neutral fallback with entailment unknown."""
         with patch("truthguard.critic.impl._get_nli", side_effect=RuntimeError("no model")):
             result = nli("hello", "world")
-        assert result == {"contradiction": 0.0, "entailment": 0.0, "neutral": 1.0}
+        assert result == {"contradiction": 0.0, "entailment": None, "neutral": 1.0}
 
 
 # ---------------------------------------------------------------------------

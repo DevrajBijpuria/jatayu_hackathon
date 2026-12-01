@@ -351,6 +351,14 @@ def _build_answer_text(
 # ---------------------------------------------------------------------------
 
 def _write_review_queue(conn: Any, clause_id: str, missing_fields: str) -> str:
+    # Asking the same unresolved question again must not pile up duplicate items.
+    open_item = conn.execute(
+        "SELECT item_id FROM review_queue WHERE clause_id = ? AND reason = 'unresolved_conflict' "
+        "AND resolved_at IS NULL",
+        [clause_id],
+    ).fetchone()
+    if open_item:
+        return open_item[0]
     item_id = str(uuid.uuid4())
     conn.execute(
         "INSERT INTO review_queue (item_id, clause_id, reason, missing_fields) VALUES (?, ?, ?, ?)",
@@ -383,30 +391,10 @@ def _write_audit_log(state: TGState) -> None:
 
 
 def _recompute_conflicts(conn: Any, concept_id: str) -> None:
-    """Delete and reinsert value_mismatch conflicts for all active clauses in the concept."""
-    rows = conn.execute(
-        "SELECT clause_id, value_num FROM clauses WHERE concept_id = ? AND status = 'active'",
-        [concept_id],
-    ).fetchall()
-    if not rows:
-        return
+    """Recompute value_mismatch conflicts for the concept with the ingest pre-index's own rules."""
+    from truthguard.ingest.impl import rebuild_value_conflicts
 
-    cids = [r[0] for r in rows]
-    ph = ",".join("?" * len(cids))
-    conn.execute(
-        f"DELETE FROM conflicts WHERE kind = 'value_mismatch' AND clause_a IN ({ph}) AND clause_b IN ({ph})",
-        cids + cids,
-    )
-    for (id_a, vn_a), (id_b, vn_b) in itertools.combinations(rows, 2):
-        if vn_a is not None and vn_b is not None and vn_a != vn_b:
-            conflict_id = f"CF-{id_a[:16]}-{id_b[:16]}"
-            try:
-                conn.execute(
-                    "INSERT INTO conflicts (conflict_id, clause_a, clause_b, kind, score) VALUES (?, ?, ?, 'value_mismatch', 1.0)",
-                    [conflict_id, id_a, id_b],
-                )
-            except Exception:
-                pass
+    rebuild_value_conflicts(conn, [concept_id])
 
 
 # ---------------------------------------------------------------------------

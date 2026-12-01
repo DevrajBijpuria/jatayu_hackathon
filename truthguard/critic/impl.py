@@ -67,7 +67,10 @@ def compare_values(conn, clause_ids: list[str]) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def nli(text_a: str, text_b: str) -> dict:
-    """DeBERTa NLI probabilities. Returns {contradiction, entailment, neutral}."""
+    """DeBERTa NLI probabilities. Returns {contradiction, entailment, neutral}.
+
+    Without the optional NLI model, entailment is None (unknown) rather than a fake 0.0.
+    """
     try:
         import torch  # type: ignore
 
@@ -80,7 +83,7 @@ def nli(text_a: str, text_b: str) -> dict:
         id2label = mdl.config.id2label
         return {id2label.get(i, str(i)).lower(): float(p) for i, p in enumerate(probs)}
     except Exception:
-        return {"contradiction": 0.0, "entailment": 0.0, "neutral": 1.0}
+        return {"contradiction": 0.0, "entailment": None, "neutral": 1.0}
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +168,7 @@ def claim_supported(claim_text: str, clause_id: str, conn) -> dict:
 
     passage = row[0]
     nli_result = nli(passage, claim_text)
-    entailment = nli_result.get("entailment", 0.0)
+    entailment = nli_result.get("entailment")  # None when the NLI model is not installed
 
     claim_nums = numbers_in_text(claim_text)
     number_present = all(grounding_check(n, passage) for n in claim_nums) if claim_nums else True
@@ -299,9 +302,10 @@ def _check_unsupported(conn, state: TGState) -> list[Finding]:
             continue
         for clause_id in claim.clause_ids:
             result = claim_supported(claim.text, clause_id, conn)
-            if result["entailment"] < 0.5 or not result["number_present"]:
+            low_entailment = result["entailment"] is not None and result["entailment"] < 0.5
+            if low_entailment or not result["number_present"]:
                 reasons = []
-                if result["entailment"] < 0.5:
+                if low_entailment:
                     reasons.append(f"entailment={result['entailment']:.2f} < 0.5")
                 if not result["number_present"]:
                     reasons.append("number not in passage")

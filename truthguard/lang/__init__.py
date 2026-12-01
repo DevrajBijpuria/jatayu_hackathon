@@ -38,7 +38,8 @@ _NUM_PATTERNS = [
 
 def normalise_number(text: str) -> float | None:
     text = text.translate(_DEVA_DIGITS).strip()
-    text = re.sub(r"[₹$€£]|Rs\.?\s*|INR\s*|रु\.?\s*|रुपये?\s*", "", text, flags=re.IGNORECASE).strip()
+    # Longest prefix first: "रु" alone would strip only part of "रुपये" and leave "पये 15,000".
+    text = re.sub(r"[₹$€£]|Rs\.?\s*|INR\s*|रुपये?\s*|रु\.?\s*", "", text, flags=re.IGNORECASE).strip()
     text_nc = text.replace(",", "")
     try:
         return float(text_nc)
@@ -100,6 +101,32 @@ def grounding_check(value_num: float, source_text: str) -> bool:
     """Return True if *value_num* appears in *source_text* in any normalised form."""
     nums = numbers_in_text(source_text)
     return any(abs(n - value_num) < 0.01 for n in nums)
+
+
+_SUBJECT_STOPWORDS = frozenset("the a an of in for all each per any to and or by with".split())
+
+
+def subject_words(subject: str | None) -> frozenset[str]:
+    """Lower-cased, singular content words: 'Managers' and 'manager' give the same set."""
+    words = set()
+    for w in re.findall(r"\w+", (subject or "").lower()):
+        if w in _SUBJECT_STOPWORDS:
+            continue
+        if len(w) > 4 and w.endswith("ies"):
+            w = w[:-3] + "y"
+        elif len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+            w = w[:-1]
+        words.add(w)
+    return frozenset(words)
+
+
+def same_subject(a: str | None, b: str | None) -> bool:
+    """Do two extracted subjects name the same group? One may be a narrower phrasing of the other
+    ('account holder' / 'savings bank account holders'). Two missing subjects also match."""
+    wa, wb = subject_words(a), subject_words(b)
+    if not wa or not wb:
+        return wa == wb
+    return wa <= wb or wb <= wa
 
 
 def detect_language(text: str) -> str:

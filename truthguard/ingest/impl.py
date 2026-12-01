@@ -16,6 +16,7 @@ Tasks 1-11 per AGENTS.md section 6:
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import pickle
 import re
@@ -33,6 +34,7 @@ from truthguard.lang import (
     grounding_check,
     is_devanagari_quality_ok,
     parse_hindi_date,
+    same_subject,
 )
 
 # ---------------------------------------------------------------------------
@@ -232,6 +234,8 @@ _META_FIELDS = {
     ),
     "doc_type": re.compile(r"Document\s+Type\s*:\s*(.+)", re.IGNORECASE),
     "translation_of": re.compile(r"Translation\s+Of\s*:\s*(.+)", re.IGNORECASE),
+    # The subject line makes a far better title than the organisation name on line one.
+    "title": re.compile(r"^\s*(?:Sub|Subject|विषय)\s*[:.\-]\s*(.+)$", re.IGNORECASE | re.MULTILINE),
 }
 
 _DATE_FMTS = ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d %B %Y", "%d %b %Y"]
@@ -422,6 +426,28 @@ class _Extraction(BaseModel):
     text_en: str | None = None
 
 
+_LLM_BACKOFF_SECONDS = (10, 30, 60)
+
+
+def _complete_with_backoff(prompt: str, variables: dict, clause_id: str) -> dict:
+    """Hosted LLMs rate-limit long ingests; a failed call must not silently become an empty
+    extraction (the clause would lose its value and concept). Wait and retry, then log."""
+    import time
+
+    from truthguard.llm import complete
+
+    for attempt in range(len(_LLM_BACKOFF_SECONDS) + 1):
+        try:
+            result = complete(prompt, variables, model="large", json_schema=_Extraction)
+            return result if isinstance(result, dict) else {}
+        except Exception as exc:
+            if attempt == len(_LLM_BACKOFF_SECONDS):
+                print(f"[ingest] {prompt} failed for {clause_id}: {type(exc).__name__}: {exc}")
+                return {}
+            time.sleep(_LLM_BACKOFF_SECONDS[attempt])
+    return {}
+
+
 def _llm_extract(
     clause_id: str,
     source_text: str,
@@ -431,43 +457,27 @@ def _llm_extract(
 ) -> dict:
     if not _has_llm():
         return {}
-    try:
-        from truthguard.llm import complete
-        result = complete(
-            "extract_clause",
-            {
-                "clause_id": clause_id,
-                "source_text": source_text,
-                "issuer": issuer or "Unknown",
-                "issued_date": str(issued_date) if issued_date else "Unknown",
-                "doc_type": doc_type,
-            },
-            model="large",
-            json_schema=_Extraction,
-        )
-        return result if isinstance(result, dict) else {}
-    except Exception:
-        return {}
+    return _complete_with_backoff(
+        "extract_clause",
+        {
+            "clause_id": clause_id,
+            "source_text": source_text,
+            "issuer": issuer or "Unknown",
+            "issued_date": str(issued_date) if issued_date else "Unknown",
+            "doc_type": doc_type,
+        },
+        clause_id,
+    )
 
 
 def _llm_extract_check(clause_id: str, source_text: str, first: dict) -> dict:
     if not _has_llm():
         return {}
-    try:
-        from truthguard.llm import complete
-        result = complete(
-            "extract_clause_check",
-            {
-                "clause_id": clause_id,
-                "source_text": source_text,
-                "first_result": json.dumps(first),
-            },
-            model="large",
-            json_schema=_Extraction,
-        )
-        return result if isinstance(result, dict) else {}
-    except Exception:
-        return {}
+    return _complete_with_backoff(
+        "extract_clause_check",
+        {"clause_id": clause_id, "source_text": source_text, "first_result": json.dumps(first)},
+        clause_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -565,7 +575,14 @@ _CONCEPT_SEEDS = [
     ("atm_cash_withdrawal_limit", "ATM or bank cash withdrawal limit",
      "cash withdrawal limit;withdrawal limit;atm limit;weekly withdrawal;cash limit"),
     ("pf_contribution_wage_ceiling", "Provident fund contribution wage ceiling",
-     "pf ceiling;epf ceiling;provident fund ceiling;wage ceiling;pf contribution ceiling"),
+     "pf ceiling;epf ceiling;provident fund ceiling;wage ceiling;pf contribution ceiling;"
+     "monthly wage ceiling;contribution wage limit;वेतन सीमा"),
+    ("pf_claim_settlement_time", "Time limit for settling PF claims",
+     "claim settlement;settlement of claims;claims shall be settled;settle claims;settled within;"
+     "death claims;claim settlement time;दावों का निपटान"),
+    ("uan_aadhaar_seeding_deadline", "Deadline to seed Aadhaar with UAN",
+     "aadhaar seeding;seed aadhaar;seeding of aadhaar;aadhaar with uan;aadhaar number;"
+     "universal account number;आधार"),
     ("pf_employee_contribution_rate", "Employee PF contribution rate",
      "employee contribution;pf employee share;epf employee rate"),
     ("pf_employer_contribution_rate", "Employer PF contribution rate",
@@ -632,6 +649,13 @@ def _seed_authority(conn) -> None:
         )
 
 
+_CONCEPT_STOPWORDS = frozenset(
+    "a an and are as at be by for from has have in is it its of on or per shall should that the "
+    "their this to under up was will with within all any each other these those such may must "
+    "की के का में से है हैं और को पर तक भी या एक यह इस द्वारा लिए".split()
+)
+
+
 def _match_concept(conn, concept_text: str, rows: list | None = None) -> str | None:
     """Match text against seeded concepts only — never creates new ones."""
     if not concept_text:
@@ -640,18 +664,22 @@ def _match_concept(conn, concept_text: str, rows: list | None = None) -> str | N
     if rows is None:
         rows = conn.execute("SELECT concept_id, label, synonyms FROM concepts").fetchall()
 
+    # A one-word concept like "limits" sits inside many seed phrases; only multi-word text may
+    # match a longer seed phrase by containment.
+    multiword = len(text_lower.split()) >= 2
     for cid, label, synonyms in rows:
         all_terms = [label.lower()] + (synonyms or "").lower().split(";")
         for term in all_terms:
-            if term and (term in text_lower or text_lower in term):
+            if term and (term in text_lower or (multiword and text_lower in term)):
                 return cid
 
-    # Word-overlap: pick concept with >= 2 matching words
-    words = set(re.findall(r"\w+", text_lower))
+    # Word-overlap: pick concept with >= 2 matching content words. Function words ("with",
+    # "to", "की", "के") must not count, or any sentence matches some concept.
+    words = set(re.findall(r"\w+", text_lower)) - _CONCEPT_STOPWORDS
     best_cid, best_score = None, 1
     for cid, label, synonyms in rows:
         all_text = " ".join([label] + (synonyms or "").split(";")).lower()
-        label_words = set(re.findall(r"\w+", all_text))
+        label_words = set(re.findall(r"\w+", all_text)) - _CONCEPT_STOPWORDS
         score = len(words & label_words)
         if score > best_score:
             best_score, best_cid = score, cid
@@ -752,34 +780,54 @@ def _are_translation_partners(conn, doc_a: str, doc_b: str) -> bool:
     return bool(row)
 
 
+def rebuild_value_conflicts(conn, concept_ids: list[str] | None = None) -> None:
+    """Recompute value_mismatch conflicts, for every concept or only the given ones.
+
+    Two active clauses conflict when they share a concept, name the same subject (compared
+    word by word, see lang.same_subject: the LLM writes 'Managers' in one circular and
+    'manager' in the next) and state different values. Translations of each other never conflict.
+    """
+    where = ""
+    params: list[Any] = []
+    if concept_ids is not None:
+        if not concept_ids:
+            return
+        where = f" AND c.concept_id IN ({','.join('?' * len(concept_ids))})"
+        params = list(concept_ids)
+        conn.execute(
+            f"DELETE FROM conflicts WHERE kind = 'value_mismatch' AND (clause_a IN "
+            f"(SELECT clause_id FROM clauses WHERE concept_id IN ({','.join('?' * len(concept_ids))})) "
+            f"OR clause_b IN (SELECT clause_id FROM clauses WHERE concept_id IN ({','.join('?' * len(concept_ids))})))",
+            params + params,
+        )
+    else:
+        conn.execute("DELETE FROM conflicts WHERE kind = 'value_mismatch'")
+
+    rows = conn.execute(
+        "SELECT c.clause_id, c.concept_id, c.subject, c.value_num, c.doc_id, d.translation_of "
+        "FROM clauses c JOIN documents d ON d.doc_id = c.doc_id "
+        "WHERE c.status = 'active' AND c.value_num IS NOT NULL AND c.concept_id IS NOT NULL" + where,
+        params,
+    ).fetchall()
+    by_concept: dict[str, list[tuple]] = {}
+    for r in sorted(rows):
+        by_concept.setdefault(r[1], []).append(r)
+    for members in by_concept.values():
+        for a, b in itertools.combinations(members, 2):
+            if a[3] == b[3] or not same_subject(a[2], b[2]):
+                continue
+            if a[5] == b[4] or b[5] == a[4]:  # translation partners
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO conflicts (conflict_id, clause_a, clause_b, kind, score) "
+                "VALUES (?, ?, ?, 'value_mismatch', 1.0)",
+                [f"{a[0]}|{b[0]}", a[0], b[0]],
+            )
+
+
 def _rebuild_conflict_index(conn) -> None:
     conn.execute("DELETE FROM conflicts")
-
-    # SQL-level exclusion: skip pairs where one doc's translation_of = the other doc
-    conn.execute("""
-        INSERT OR IGNORE INTO conflicts
-            (conflict_id, clause_a, clause_b, kind, score)
-        SELECT
-            a.clause_id || '|' || b.clause_id,
-            a.clause_id,
-            b.clause_id,
-            'value_mismatch',
-            1.0
-        FROM clauses a
-        JOIN clauses b
-          ON  a.concept_id = b.concept_id
-         AND  coalesce(a.subject, '') = coalesce(b.subject, '')
-         AND  a.clause_id < b.clause_id
-        JOIN documents da ON da.doc_id = a.doc_id
-        JOIN documents db ON db.doc_id = b.doc_id
-        WHERE a.status = 'active'
-          AND b.status = 'active'
-          AND a.value_num IS NOT NULL
-          AND b.value_num IS NOT NULL
-          AND a.value_num <> b.value_num
-          AND NOT (coalesce(da.translation_of, '') = b.doc_id
-               OR  coalesce(db.translation_of, '') = a.doc_id)
-    """)
+    rebuild_value_conflicts(conn)
 
     nli = _get_nli()
     if nli is None:
@@ -859,8 +907,13 @@ def _process_one(
     doc_id_override: str | None = None,
     translation_of: str | None = None,
     force: bool = False,
+    header_meta: dict[str, Any] | None = None,
 ) -> str | None:
-    """Insert one document + its clauses. Returns doc_id or None on error."""
+    """Insert one document + its clauses. Returns doc_id or None on error.
+
+    header_meta: metadata read from the whole file, for halves of a bilingual circular whose
+    issuer and date sit in the shared header above the language sections.
+    """
     content_hash = _sha256(text)
     existing = conn.execute(
         "SELECT doc_id FROM documents WHERE content_hash = ?", [content_hash]
@@ -874,6 +927,9 @@ def _process_one(
         conn.execute("DELETE FROM documents WHERE doc_id = ?", [old_id])
 
     meta = _extract_doc_meta(p, text)
+    for key in ("issuer", "issued_date", "doc_type"):
+        if header_meta and not meta.get(key) and header_meta.get(key):
+            meta[key] = header_meta[key]
     lang = detect_language(text)
 
     doc_id = _unique_doc_id(conn, doc_id_override or meta["doc_id"])
@@ -942,11 +998,11 @@ def _process_one(
             if grounding_check(value_num, src):
                 second = _llm_extract_check(cid, src, extracted)
                 if second:
-                    agree = (
-                        second.get("value_num") == value_num
-                        and second.get("effective_date") == eff_date_str
-                        and second.get("scope") == extracted.get("scope")
-                    )
+                    # Compare what the check is for: the value, and the date when both readings
+                    # give one. Scope and date wording are free text ("per account holder" vs
+                    # "per week per account holder"), so raw string equality flagged correct clauses.
+                    d1, d2 = _parse_date(eff_date_str or ""), _parse_date(second.get("effective_date") or "")
+                    agree = second.get("value_num") == value_num and (d1 is None or d2 is None or d1 == d2)
                     extract_conf = 1.0 if agree else 0.5
                     if not agree:
                         status = "needs_review"
@@ -972,16 +1028,14 @@ def _process_one(
 
         super_refs = _find_supersession_refs(src)
 
-        # Try seeded-concept match on LLM concept first, then fall back to src text
-        # (_map_concept always returns something via new-concept creation, so use
-        # _match_concept for the first two passes to give src text a fair chance)
+        # Seeded concepts first (LLM concept, then the source text). Only a clause that states a
+        # value may open a new topic for review: unmatched sentences without one are boilerplate
+        # ("This circular is effective from ...", "Circular X stands superseded") and a one-member
+        # topic cannot conflict with anything anyway.
         llm_concept = extracted.get("concept") or ""
-        concept_id = (
-            _match_concept(conn, llm_concept)
-            or _match_concept(conn, src)
-            or _map_concept(conn, llm_concept)
-            or _map_concept(conn, src)
-        )
+        concept_id = _match_concept(conn, llm_concept) or _match_concept(conn, src)
+        if concept_id is None and value_num is not None:
+            concept_id = _map_concept(conn, llm_concept)
 
         issuer = extracted.get("issuer") or meta.get("issuer")
         authority_rank: int | None = None
@@ -1062,9 +1116,9 @@ def run(paths: list[str], access_level: str = "all", force: bool = False) -> lis
             en_id = _unique_doc_id(conn, f"{base_id}-EN")
             hi_id = _unique_doc_id(conn, f"{base_id}-HI")
             d_en = _process_one(conn, p, en_text, access_level, doc_id_override=en_id,
-                                translation_of=hi_id, force=force)
+                                translation_of=hi_id, force=force, header_meta=meta_check)
             d_hi = _process_one(conn, p, hi_text, access_level, doc_id_override=hi_id,
-                                translation_of=en_id, force=force)
+                                translation_of=en_id, force=force, header_meta=meta_check)
             for d in (d_en, d_hi):
                 if d:
                     doc_ids.append(d)
