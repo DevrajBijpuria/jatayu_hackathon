@@ -9,7 +9,7 @@ export default auth((req) => {
 
   // Development mode without login: the header's demo-user switcher applies.
   if (!ENABLE_SSO) {
-    return onLogin ? NextResponse.redirect(new URL("/ask", req.url)) : NextResponse.next();
+    return onLogin ? NextResponse.redirect(new URL("/", req.url)) : NextResponse.next();
   }
 
   const session = req.auth as (typeof req.auth & { error?: string }) | null;
@@ -18,7 +18,7 @@ export default auth((req) => {
   if (onLogin) {
     // ?reason=... means the login page must first clear a stale local session.
     return signedIn && !searchParams.has("reason")
-      ? NextResponse.redirect(new URL("/ask", req.url))
+      ? NextResponse.redirect(new URL("/", req.url))
       : NextResponse.next();
   }
   if (!signedIn) {

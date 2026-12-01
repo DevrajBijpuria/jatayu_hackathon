@@ -2,19 +2,138 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Design tokens as RGB channels. Neutrals lean toward the navy brand colour.
+   Contrast pairs used for text meet WCAG 2.1 AA (4.5:1) in both themes. */
 :root {
-  --bg: #f8fafc;
-  --fg: #0f172a;
+  --bg: 244 246 251;
+  --surface: 255 255 255;
+  --muted: 236 240 247;
+  --line: 214 221 234;
+  --fg: 15 27 51;
+  --subtle: 74 88 120;
+
+  --brand: 22 46 92;
+  --brand-fg: 255 255 255;
+  --brand-soft: 225 233 248;
+
+  --accent: 240 140 26;
+  --accent-hover: 224 122 10;
+  --accent-fg: 11 23 48;
+  --accent-soft: 255 236 209;
+
+  --nav: 14 30 61;
+  --nav-fg: 236 241 250;
+  --nav-dim: 168 184 214;
+  --nav-active: 33 58 108;
+
+  --ok: 17 107 58;
+  --ok-soft: 224 245 233;
+  --warn: 138 75 0;
+  --warn-soft: 255 241 214;
+  --bad: 163 35 27;
+  --bad-soft: 253 231 229;
+
+  --focus: 196 102 0;
+  color-scheme: light;
 }
 
-body {
-  background: var(--bg);
-  color: var(--fg);
-  font-family: ui-sans-serif, system-ui, sans-serif;
+.dark {
+  --bg: 10 18 34;
+  --surface: 17 28 49;
+  --muted: 24 37 63;
+  --line: 41 57 90;
+  --fg: 230 236 247;
+  --subtle: 160 175 204;
+
+  --brand: 143 177 245;
+  --brand-fg: 10 18 34;
+  --brand-soft: 30 48 84;
+
+  --accent: 245 160 60;
+  --accent-hover: 250 178 92;
+  --accent-fg: 11 23 48;
+  --accent-soft: 70 46 14;
+
+  --nav: 8 16 32;
+  --nav-fg: 230 236 247;
+  --nav-dim: 150 166 198;
+  --nav-active: 30 48 84;
+
+  --ok: 126 226 168;
+  --ok-soft: 15 51 34;
+  --warn: 248 199 122;
+  --warn-soft: 58 42 12;
+  --bad: 247 163 156;
+  --bad-soft: 62 23 20;
+
+  --focus: 245 160 60;
+  color-scheme: dark;
 }
 
-.highlight {
-  background: #fef08a;
-  border-radius: 2px;
-  padding: 0 2px;
+@layer base {
+  body {
+    @apply bg-bg font-sans text-fg antialiased;
+  }
+  /* Visible keyboard focus everywhere (GIGW / WCAG 2.4.7). */
+  :focus-visible {
+    outline: 2px solid rgb(var(--focus));
+    outline-offset: 2px;
+  }
+  :lang(hi) {
+    line-height: 1.7;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-line bg-surface;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium
+      transition-colors disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none;
+  }
+  .btn-primary {
+    @apply btn bg-accent text-accent-fg hover:bg-accent-hover;
+  }
+  .btn-secondary {
+    @apply btn border border-line bg-surface text-fg hover:bg-muted;
+  }
+  .btn-ghost {
+    @apply btn px-2.5 text-subtle hover:bg-muted hover:text-fg;
+  }
+  .btn-danger {
+    @apply btn border border-bad/40 bg-surface text-bad hover:bg-bad-soft;
+  }
+  .input {
+    @apply w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-fg
+      placeholder:text-subtle focus:border-focus focus:outline-none focus:ring-2 focus:ring-focus/40;
+  }
+  .label {
+    @apply mb-1 block text-sm font-medium text-fg;
+  }
+  .badge {
+    @apply inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-0.5 text-xs font-semibold;
+  }
+  .th {
+    @apply px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-subtle;
+  }
+  .td {
+    @apply px-4 py-3 align-top text-sm;
+  }
+  .mark-deciding {
+    @apply rounded bg-accent-soft px-0.5 text-fg ring-1 ring-accent/60;
+  }
+  .mark-diff {
+    @apply rounded bg-warn-soft px-0.5 font-semibold text-warn;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

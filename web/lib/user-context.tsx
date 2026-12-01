@@ -19,6 +19,8 @@ interface UserCtx {
   authHeaders: () => AuthHeaders;
   isAdmin: boolean;
   me: Me | null;
+  /** The user's role is known (admin-only screens can decide what to show). */
+  ready: boolean;
 }
 
 const Ctx = createContext<UserCtx | null>(null);
@@ -60,7 +62,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
   if (ENABLE_SSO && (status === "loading" || (status === "authenticated" && !token))) return null;
 
   return (
-    <Ctx.Provider value={{ xUser, setXUser, authHeaders, isAdmin, me }}>
+    <Ctx.Provider value={{ xUser, setXUser, authHeaders, isAdmin, me, ready: !ENABLE_SSO || me !== null }}>
       {children}
     </Ctx.Provider>
   );
