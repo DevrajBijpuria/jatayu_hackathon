@@ -30,6 +30,18 @@ Employees' Provident Funds and Miscellaneous Provisions Act, 1952.
 
 EPFO circulars index: https://www.epfindia.gov.in/site_en/Circulars.php
 
+### Synthetic EPFO demo circulars
+
+These four files are **synthetic demo data**, written for TruthGuard's Ask examples. They are
+not EPFO circulars and their circular numbers do not exist. Each one plants a known outcome:
+
+| File | Purpose | Expected answer |
+|------|---------|-----------------|
+| `epfo-claims-2019.txt` | General claim settlement time (20 days) | With the 2021 file: `RESOLVED_BY_SCOPE` |
+| `epfo-claims-2021.txt` | Death claims only (7 days) | With the 2019 file: `RESOLVED_BY_SCOPE` |
+| `epfo-kyc-2017.txt` | Aadhaar–UAN seeding within 30 days, dated and issued | With the office note: `UNRESOLVED` |
+| `epfo-kyc-office-note.txt` | Same rule, 60 days, **no date and no issuer** | `UNRESOLVED` until an admin fills both in the Review Queue |
+
 ## Acme Corpus (`data/raw/acme/`)
 
 Synthetic documents. No external sources.

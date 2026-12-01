@@ -1,0 +1,7 @@
+OFFICE NOTE
+Document ID: EPFO-KYC-NOTE
+Document Type: memo
+
+Sub: Aadhaar seeding of UAN - reminder to employers
+
+Employers may seed the Aadhaar number of an employee with the employee's Universal Account Number (UAN) within 60 days of the employee joining.

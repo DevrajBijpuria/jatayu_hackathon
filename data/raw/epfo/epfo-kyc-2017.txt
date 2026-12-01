@@ -1,0 +1,18 @@
+EMPLOYEES PROVIDENT FUND ORGANISATION
+Circular No. EPFO/KYC/2017/02
+Document ID: EPFO-KYC-2017
+Issuer: Employees Provident Fund Organisation
+Issued Date: 2017-08-01
+Document Type: circular
+
+Sub: Seeding of Aadhaar with Universal Account Number
+
+All employers covered under the EPF & MP Act, 1952 are informed as follows:
+
+1. Aadhaar seeding
+
+Employers shall seed the Aadhaar number of every employee with the employee's Universal Account Number (UAN) within 30 days of the employee joining.
+
+2. Verification
+
+The employer shall verify the seeded Aadhaar through the Employer Portal using the digital signature of the authorised signatory.
